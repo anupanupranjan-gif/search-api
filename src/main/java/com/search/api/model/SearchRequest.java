@@ -44,4 +44,25 @@ public class SearchRequest {
     }
     public String getSessionId() { return sessionId; }
     public void setSessionId(String sessionId) { this.sessionId = sessionId; }
+
+    // NR-TBD: rating floor (explicit, or extracted from "4 stars and up"), and
+    // whether NexaRank's query-extracted filters may be applied at all — false
+    // when the shopper removed an auto-applied filter chip in the UI.
+    private Double minRating;
+    private boolean autoFilters = true;
+
+    public Double getMinRating() { return minRating; }
+    public void setMinRating(Double minRating) { this.minRating = minRating; }
+    public boolean isAutoFilters() { return autoFilters; }
+    public void setAutoFilters(boolean autoFilters) { this.autoFilters = autoFilters; }
+
+    /** Shallow copy, used to re-run a search without auto-applied filters. */
+    public SearchRequest copy() {
+        SearchRequest c = new SearchRequest();
+        c.query = query; c.mode = mode; c.category = category; c.brand = brand;
+        c.minPrice = minPrice; c.maxPrice = maxPrice; c.page = page; c.size = size;
+        c.selectedFacets = selectedFacets; c.sessionId = sessionId;
+        c.minRating = minRating; c.autoFilters = autoFilters;
+        return c;
+    }
 }

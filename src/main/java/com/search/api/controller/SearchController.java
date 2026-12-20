@@ -37,6 +37,9 @@ public class SearchController {
     private String nexarankBaseUrl;
     private final Timer searchLatencyTimer;
 
+    @Value("${ask.local-rewrite:false}")
+    private boolean askLocalRewrite;
+
     public SearchController(SearchService searchService,
                             QueryRewriteService queryRewriteService,
                             RagService ragService,
@@ -63,6 +66,8 @@ public class SearchController {
             @RequestParam(defaultValue = "20") int size,
             @RequestParam(defaultValue = "false") boolean rewrite,
             @RequestParam(required = false) String sessionId,
+            @RequestParam(required = false) Double minRating,
+            @RequestParam(defaultValue = "true") boolean autoFilters,
             @RequestParam java.util.Map<String, String> allParams
     ) {
         if (q == null || q.isBlank()) {
@@ -99,6 +104,8 @@ public class SearchController {
                 req.setSize(effectiveSize);
                 req.setSelectedFacets(selectedFacets);
                 req.setSessionId(sessionId);
+                req.setMinRating(minRating);
+                req.setAutoFilters(autoFilters);
 
                 SearchResponse response = searchService.search(req);
                 if (rewrittenQuery != null) {
@@ -129,6 +136,8 @@ public class SearchController {
                             retryReq.setSize(effectiveSize);
                             retryReq.setSelectedFacets(selectedFacets);
                             retryReq.setSessionId(sessionId);
+                            retryReq.setMinRating(minRating);
+                            retryReq.setAutoFilters(autoFilters);
 
                             SearchResponse retryResponse = searchService.search(retryReq);
                             if (retryResponse.getTotal() > 0) {
@@ -268,7 +277,8 @@ public class SearchController {
             @RequestParam(required = false) String category,
             @RequestParam(required = false) Double minPrice,
             @RequestParam(required = false) Double maxPrice,
-            @RequestParam(defaultValue = "false") boolean compare
+            @RequestParam(defaultValue = "false") boolean compare,
+            @RequestParam(defaultValue = "true") boolean autoFilters
     ) {
         if (q == null || q.isBlank()) {
             return ResponseEntity.badRequest()
@@ -276,7 +286,13 @@ public class SearchController {
         }
 
         try {
-            String searchQuery = queryRewriteService.rewrite(q);
+            // NR-TBD: send the shopper's own question to search (and so to NexaRank),
+            // not a local LLM expansion of it. NexaRank's FILTER_EXTRACTION turns
+            // "under $100" into a real price filter, and merch rules match what the
+            // shopper actually typed instead of a model-generated keyword list —
+            // which also drifted off-topic ("waterproof socks" for a boots question).
+            // The old local rewrite is kept behind ask.local-rewrite for comparison.
+            String searchQuery = askLocalRewrite ? queryRewriteService.rewrite(q) : q;
             log.info("Ask: question='{}' -> searchQuery='{}'", q, searchQuery);
 
             SearchRequest req = new SearchRequest();
@@ -287,10 +303,13 @@ public class SearchController {
             req.setMaxPrice(maxPrice);
             req.setPage(0);
             req.setSize(10);
+            req.setAutoFilters(autoFilters);
 
             SearchResponse searchResponse = searchService.search(req);
 
-            String ragCacheKey = q + ":" + compare;
+            // autoFilters changes which products the answer is built from (NR-TBD).
+            // The broader incomplete-key issue (category/price/mode) is tracked separately.
+            String ragCacheKey = q + ":" + compare + ":" + autoFilters;
             String answer = cacheService.getRagAnswer(ragCacheKey);
             boolean fromCache = answer != null;
 
@@ -311,6 +330,8 @@ public class SearchController {
             result.put("products", searchResponse.getHits());
             result.put("total", searchResponse.getTotal());
             result.put("tookMs", searchResponse.getTookMs());
+            result.put("appliedFilters", searchResponse.getAppliedFilters());
+            result.put("autoFiltersRelaxed", searchResponse.isAutoFiltersRelaxed());
 
             return ResponseEntity.ok(result);
 

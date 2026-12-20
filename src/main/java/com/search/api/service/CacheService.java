@@ -36,7 +36,10 @@ public class CacheService {
 
     // ── Search results cache ──────────────────────────────────────────────────
 
-    public record CachedSearch(List<SearchResponse.SearchHit> hits, Map<String, Object> facets, long totalHits) {}
+    // appliedFilters (NR-TBD) is null on entries written before it existed — Jackson
+    // leaves a missing record component null, so old entries still deserialize.
+    public record CachedSearch(List<SearchResponse.SearchHit> hits, Map<String, Object> facets, long totalHits,
+                               Map<String, Object> appliedFilters) {}
 
     public CachedSearch getSearchResults(String key) {
         try {
@@ -50,9 +53,10 @@ public class CacheService {
         }
     }
 
-    public void putSearchResults(String key, List<SearchResponse.SearchHit> hits, Map<String, Object> facets, long totalHits) {
+    public void putSearchResults(String key, List<SearchResponse.SearchHit> hits, Map<String, Object> facets, long totalHits,
+                                 Map<String, Object> appliedFilters) {
         try {
-            String val = objectMapper.writeValueAsString(new CachedSearch(hits, facets, totalHits));
+            String val = objectMapper.writeValueAsString(new CachedSearch(hits, facets, totalHits, appliedFilters));
             redis.opsForValue().set("search:" + key, val, searchTtl, TimeUnit.SECONDS);
             log.debug("Cache SET search: {} (TTL {}s)", key, searchTtl);
         } catch (Exception e) {
@@ -113,14 +117,16 @@ public class CacheService {
     // ── Cache key builders ────────────────────────────────────────────────────
 
     public String searchKey(String q, String mode, String category, String brand,
-                            Double minPrice, Double maxPrice, int page, String facetSignature,
-                            String rulesVersion) {
-        return String.format("%s:%s:%s:%s:%s:%s:%d:%s:%s",
+                            Double minPrice, Double maxPrice, Double minRating, boolean autoFilters,
+                            int page, String facetSignature, String rulesVersion) {
+        return String.format("%s:%s:%s:%s:%s:%s:%s:%s:%d:%s:%s",
                 q, mode,
                 category != null ? category : "",
                 brand != null ? brand : "",
                 minPrice != null ? minPrice : "",
                 maxPrice != null ? maxPrice : "",
+                minRating != null ? minRating : "",
+                autoFilters ? "auto" : "noauto",
                 page,
                 facetSignature != null ? facetSignature : "",
                 rulesVersion != null ? rulesVersion : "").hashCode() + "";

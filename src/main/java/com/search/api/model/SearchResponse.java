@@ -46,6 +46,18 @@ public class SearchResponse {
     public boolean isRecovered() { return recovered; }
     public void setRecovered(boolean recovered) { this.recovered = recovered; }
 
+    // NR-TBD: filters NexaRank extracted from the query text and this search
+    // actually applied (e.g. {"maxPrice": 100.0, "brand": "Columbia"}), so the
+    // UI can show them as removable chips. Null when none were applied.
+    private Map<String, Object> appliedFilters;
+    // True when the auto-applied filters returned nothing and were dropped.
+    private boolean autoFiltersRelaxed;
+
+    public Map<String, Object> getAppliedFilters() { return appliedFilters; }
+    public void setAppliedFilters(Map<String, Object> appliedFilters) { this.appliedFilters = appliedFilters; }
+    public boolean isAutoFiltersRelaxed() { return autoFiltersRelaxed; }
+    public void setAutoFiltersRelaxed(boolean autoFiltersRelaxed) { this.autoFiltersRelaxed = autoFiltersRelaxed; }
+
     public static class SearchHit {
         private String productId;
         private String title;

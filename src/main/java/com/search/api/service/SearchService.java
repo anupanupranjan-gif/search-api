@@ -104,6 +104,9 @@ public class SearchService {
 
     public com.search.api.model.SearchResponse search(com.search.api.model.SearchRequest req) throws Exception {
         long start = System.currentTimeMillis();
+        // NR-TBD: snapshot before enrichment mutates req (query text, auto filters),
+        // so a zero-result auto-filtered search can be re-run exactly as asked.
+        final com.search.api.model.SearchRequest originalReq = req.copy();
 
         boolean isMatchAll = req.getQuery() == null || req.getQuery().isBlank()
                 || req.getQuery().trim().equals("*");
@@ -121,7 +124,8 @@ public class SearchService {
         String facetSignature = String.valueOf(facetConfigs);
         String rulesVersion = cacheService.getRulesVersion(nexaRankTenantId, nexaRankProjectId);
         String cacheKey = cacheService.searchKey(req.getQuery(), req.getMode(),
-                req.getCategory(), req.getBrand(), req.getMinPrice(), req.getMaxPrice(), req.getPage(),
+                req.getCategory(), req.getBrand(), req.getMinPrice(), req.getMaxPrice(),
+                req.getMinRating(), req.isAutoFilters(), req.getPage(),
                 facetSignature, rulesVersion);
         CacheService.CachedSearch cached = cacheService.getSearchResults(cacheKey);
         if (cached != null) {
@@ -130,6 +134,7 @@ public class SearchService {
             com.search.api.model.SearchResponse cachedResponse = new com.search.api.model.SearchResponse(
                     cached.totalHits(), req.getPage(), req.getSize(), req.getMode() + ":cached", took, cached.hits());
             cachedResponse.setFacets(cached.facets());
+            cachedResponse.setAppliedFilters(cached.appliedFilters());
             return cachedResponse;
         }
 
@@ -160,6 +165,12 @@ public class SearchService {
                 return redirectResponse;
             }
         }
+
+        // NR-TBD: NexaRank's FILTER_EXTRACTION turned phrases like "under $100" into
+        // structured filters — apply them unless the shopper switched them off.
+        Map<String, Object> appliedFilters = (!isMatchAll && req.isAutoFilters() && enriched.hasExtractedFilters())
+                ? applyExtractedFilters(req, enriched)
+                : null;
         final NexaRankEnrichedQuery finalEnriched = enriched;
         final List<Map<String, Object>> finalFacetConfigs = facetConfigs;
 
@@ -171,6 +182,19 @@ public class SearchService {
                     default        -> hybridSearch(req, finalEnriched, finalFacetConfigs);
                 };
         List<SearchHit> hits = result.hits();
+
+        // NR-TBD: auto-applied filters that leave nothing to show are worse than no
+        // filters — re-run once without them (and don't cache the empty result, or
+        // later cache hits would skip this relaxation).
+        if (appliedFilters != null && result.totalHits() == 0) {
+            log.info("Auto filters {} returned 0 results for query='{}', relaxing",
+                    appliedFilters, originalReq.getQuery());
+            com.search.api.model.SearchRequest relaxed = originalReq.copy();
+            relaxed.setAutoFilters(false);
+            com.search.api.model.SearchResponse relaxedResponse = search(relaxed);
+            relaxedResponse.setAutoFiltersRelaxed(true);
+            return relaxedResponse;
+        }
 
         long took = System.currentTimeMillis() - start;
         log.info("Search [{}] query='{}' results={} took={}ms nexarank_rules={}",
@@ -196,17 +220,64 @@ public class SearchService {
         // the full enrich() round trip down to a single Redis round trip.
         String writeRulesVersion = cacheService.getRulesVersion(nexaRankTenantId, nexaRankProjectId);
         String writeCacheKey = writeRulesVersion.equals(rulesVersion) ? cacheKey
-                : cacheService.searchKey(req.getQuery(), req.getMode(),
-                    req.getCategory(), req.getBrand(), req.getMinPrice(), req.getMaxPrice(), req.getPage(),
-                    facetSignature, writeRulesVersion);
-        cacheService.putSearchResults(writeCacheKey, hits, result.facets(), result.totalHits());
+                : cacheService.searchKey(originalReq.getQuery(), originalReq.getMode(),
+                    originalReq.getCategory(), originalReq.getBrand(), originalReq.getMinPrice(),
+                    originalReq.getMaxPrice(), originalReq.getMinRating(), originalReq.isAutoFilters(),
+                    originalReq.getPage(), facetSignature, writeRulesVersion);
+        cacheService.putSearchResults(writeCacheKey, hits, result.facets(), result.totalHits(), appliedFilters);
 
         List<SearchHit> responseHits = applyPersonalization(hits, finalEnriched);
 
         com.search.api.model.SearchResponse searchResponse = new com.search.api.model.SearchResponse(
                 result.totalHits(), req.getPage(), req.getSize(), req.getMode(), took, responseHits);
         searchResponse.setFacets(result.facets());
+        searchResponse.setAppliedFilters(appliedFilters);
         return searchResponse;
+    }
+
+    /**
+     * NR-TBD: copies NexaRank-extracted filters onto the request, never overriding
+     * a filter the shopper set explicitly. Field names come from NexaRank's
+     * facet_config for this project; only the fields this index actually has
+     * are applied. Returns what was applied (UI chip data), or null if nothing.
+     */
+    private Map<String, Object> applyExtractedFilters(com.search.api.model.SearchRequest req,
+                                                      NexaRankEnrichedQuery enriched) {
+        NexaRankEnrichedQuery.ExtractedFilters f = enriched.getExtractedFilters();
+        Map<String, Object> applied = new java.util.LinkedHashMap<>();
+
+        if (f.ranges() != null) {
+            NexaRankEnrichedQuery.Range price = f.ranges().get("price");
+            if (price != null && req.getMinPrice() == null && req.getMaxPrice() == null) {
+                req.setMinPrice(price.min());
+                req.setMaxPrice(price.max());
+                if (price.min() != null) applied.put("minPrice", price.min());
+                if (price.max() != null) applied.put("maxPrice", price.max());
+            }
+            NexaRankEnrichedQuery.Range rating = f.ranges().get("rating");
+            if (rating != null && rating.min() != null && req.getMinRating() == null) {
+                req.setMinRating(rating.min());
+                applied.put("minRating", rating.min());
+            }
+        }
+        if (f.terms() != null) {
+            String brand = f.terms().get("brand.keyword");
+            if (brand != null && (req.getBrand() == null || req.getBrand().isBlank())) {
+                req.setBrand(brand);
+                applied.put("brand", brand);
+            }
+        }
+        if (applied.isEmpty()) return null;
+
+        // The filter phrases ("under $100") are noise for BM25/vector matching. When a
+        // rule matched, the query was already replaced by NexaRank's expandedQuery above,
+        // which is built from the same phrase-stripped text — so only replace it here.
+        if (f.searchText() != null && !enriched.hasRules()) {
+            req.setQuery(f.searchText());
+        }
+        applied.put("searchText", req.getQuery());
+        log.info("Applied NexaRank-extracted filters {} for query='{}'", applied, enriched.getOriginalQuery());
+        return applied;
     }
 
     // ── Match-all: for category browsing with no query ────────────────────────
@@ -579,6 +650,10 @@ public class SearchService {
                     .field("brand.keyword")
                     .value(FieldValue.of(req.getBrand()))
             )._toQuery());
+        }
+
+        if (req.getMinRating() != null) {
+            filters.add(RangeQuery.of(r -> r.field("rating").gte(JsonData.of(req.getMinRating())))._toQuery());
         }
 
         if (req.getMinPrice() != null || req.getMaxPrice() != null) {

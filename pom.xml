@@ -109,7 +109,8 @@
                  unbuildable from source since NR-117 shipped - only ever running
                  from a pre-built ghcr.io image. Found 2026-08-20 while rebuilding
                  from source for the first time this session. -->
-            <version>1.0.6</version>
+            <!-- 1.0.7 (NR-TBD): adds EnrichedQuery.extractedFilters -->
+            <version>1.0.7</version>
         </dependency>
     </dependencies>
 

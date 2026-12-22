@@ -96,6 +96,8 @@ nexarank:
   # LLM_CATEGORY_INFERENCE enabled on gemma3:1b, enrich takes ~4-6s, and a timeout
   # silently drops ALL enrichment (extracted filters and merch rules) for that search.
   read-timeout-ms: ${NEXARANK_READ_TIMEOUT_MS:15000}
+  # How long a zero-result search waits for NexaRank's LLM recovery suggestion.
+  recovery-timeout-ms: ${NEXARANK_RECOVERY_TIMEOUT_MS:8000}
   # nexarank-java-sdk's NexaRankClient (used for rule enrichment) binds its own
   # in-process cache TTL to "nexarank.cache-ttl" (a duration string), NOT
   # "nexarank.cache-ttl-seconds" above (that key is only read by FacetClient,

@@ -37,6 +37,17 @@ public class SearchController {
     private String nexarankBaseUrl;
     private final Timer searchLatencyTimer;
 
+    // Shared secret nexarank-api requires (NR-179) before it trusts the
+    // X-Tenant-Id/X-Project-Id headers on these direct calls. Without it every
+    // search-event / zero-result / recovery call was rejected with 403.
+    @Value("${nexarank.api-key:}")
+    private String nexarankApiKey;
+
+    // NR-59 recovery waits on an LLM call in nexarank-api; 3s was shorter than
+    // gemma3:1b takes, so recovery could never return a suggestion.
+    @Value("${nexarank.recovery-timeout-ms:8000}")
+    private long recoveryTimeoutMs;
+
     @Value("${ask.local-rewrite:false}")
     private boolean askLocalRewrite;
 
@@ -176,6 +187,7 @@ public class SearchController {
                         .header("Content-Type", "application/json")
                         .header("X-Tenant-Id", "default")
                         .header("X-Project-Id", "main")
+                        .header("X-Api-Key", nexarankApiKey)
                         .POST(java.net.http.HttpRequest.BodyPublishers.ofString(seJson))
                         .build();
                     httpClient.sendAsync(seReq, java.net.http.HttpResponse.BodyHandlers.ofString());
@@ -192,6 +204,7 @@ public class SearchController {
                             .header("Content-Type", "application/json")
                             .header("X-Tenant-Id", "default")
                             .header("X-Project-Id", "main")
+                            .header("X-Api-Key", nexarankApiKey)
                             .POST(java.net.http.HttpRequest.BodyPublishers.ofString(zrJson))
                             .build();
                         httpClient.sendAsync(zrReq, java.net.http.HttpResponse.BodyHandlers.ofString());
@@ -226,7 +239,8 @@ public class SearchController {
                     .header("Content-Type", "application/json")
                     .header("X-Tenant-Id", "default")
                     .header("X-Project-Id", "main")
-                    .timeout(java.time.Duration.ofSeconds(3))
+                    .header("X-Api-Key", nexarankApiKey)
+                    .timeout(java.time.Duration.ofMillis(recoveryTimeoutMs))
                     .POST(java.net.http.HttpRequest.BodyPublishers.ofString(reqJson))
                     .build();
             java.net.http.HttpResponse<String> resp = httpClient.send(req, java.net.http.HttpResponse.BodyHandlers.ofString());

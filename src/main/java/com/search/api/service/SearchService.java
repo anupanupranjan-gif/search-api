@@ -144,7 +144,12 @@ public class SearchService {
             enriched = nexaRankClient.enrich(req.getQuery(), req.getSessionId(), req.getSelectedFacets());
             if (enriched.hasRules()) {
                 log.info("NexaRank: {} rules applied for query='{}'", enriched.getAppliedRulesCount(), req.getQuery());
-                // Apply synonym expansion to query before search
+            }
+            // Use NexaRank's search text: SYNONYM expansion, and (when auto filters
+            // are on) its cleaned / LLM-rewritten query. This used to be applied
+            // only when a rule matched, so the spell-correction, stopword and
+            // LLM_QUERY_REWRITE stages never reached the engine for most searches.
+            if (enriched.hasRules() || req.isAutoFilters()) {
                 String expandedQuery = nexaRankEnricher.getExpandedQuery(req.getQuery(), enriched);
                 if (!expandedQuery.equals(req.getQuery())) {
                     req.setQuery(expandedQuery);
@@ -269,10 +274,10 @@ public class SearchService {
         }
         if (applied.isEmpty()) return null;
 
-        // The filter phrases ("under $100") are noise for BM25/vector matching. When a
-        // rule matched, the query was already replaced by NexaRank's expandedQuery above,
-        // which is built from the same phrase-stripped text — so only replace it here.
-        if (f.searchText() != null && !enriched.hasRules()) {
+        // The filter phrases ("under $100") are noise for BM25/vector matching. Normally
+        // the query was already replaced by NexaRank's expandedQuery above (built from the
+        // same phrase-stripped text) — only fall back to searchText if it wasn't.
+        if (f.searchText() != null && req.getQuery().equals(enriched.getOriginalQuery())) {
             req.setQuery(f.searchText());
         }
         applied.put("searchText", req.getQuery());

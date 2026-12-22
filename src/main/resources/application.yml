@@ -72,6 +72,7 @@ ollama:
 prompts:
   rag-answer: ${PROMPTS_RAG_ANSWER:}
   rag-compare: ${PROMPTS_RAG_COMPARE:}
+  rag-chat: ${PROMPTS_RAG_CHAT:}
   query-rewrite: ${PROMPTS_QUERY_REWRITE:}
   keyword-extraction: ${PROMPTS_KEYWORD_EXTRACTION:}
 cache:

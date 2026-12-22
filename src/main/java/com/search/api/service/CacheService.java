@@ -11,6 +11,10 @@ import org.springframework.stereotype.Service;
 
 import java.util.List;
 import java.util.Map;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.HexFormat;
 import java.util.concurrent.TimeUnit;
 
 @Service
@@ -95,10 +99,29 @@ public class CacheService {
 
     // ── RAG answer cache ──────────────────────────────────────────────────────
 
+    /**
+     * NR-215: an answer depends only on the question, answer-vs-compare, and the
+     * exact products handed to the LLM. Keying on those product IDs (instead of
+     * the request params) covers category, price, mode, autoFilters, merch rules
+     * and tenant without listing each one, and can't serve an answer about a
+     * different set of products. SHA-256 instead of String.hashCode() to avoid
+     * 32-bit collisions between unrelated questions.
+     */
+    public static String ragKey(String question, boolean compare, List<String> productIds) {
+        String raw = "v2|" + (compare ? "compare" : "answer") + "|" + question.trim()
+                + "|" + String.join(",", productIds);
+        try {
+            byte[] d = MessageDigest.getInstance("SHA-256").digest(raw.getBytes(StandardCharsets.UTF_8));
+            return HexFormat.of().formatHex(d);
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
     public String getRagAnswer(String key) {
         try {
-            String val = redis.opsForValue().get("rag:" + key.hashCode());
-            if (val != null) log.info("Cache HIT RAG: {}", key.substring(0, Math.min(50, key.length())));
+            String val = redis.opsForValue().get("rag:" + key);
+            if (val != null) log.info("Cache HIT RAG: {}", key.substring(0, 12));
             return val;
         } catch (Exception e) {
             log.warn("Cache read error for RAG key: {}", e.getMessage());
@@ -108,7 +131,7 @@ public class CacheService {
 
     public void putRagAnswer(String key, String answer) {
         try {
-            redis.opsForValue().set("rag:" + key.hashCode(), answer, ragTtl, TimeUnit.SECONDS);
+            redis.opsForValue().set("rag:" + key, answer, ragTtl, TimeUnit.SECONDS);
         } catch (Exception e) {
             log.warn("Cache write error for RAG key: {}", e.getMessage());
         }

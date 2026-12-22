@@ -72,7 +72,22 @@ public class RagService {
 
     private final ObjectMapper objectMapper = new ObjectMapper();
 
-    public String answer(String question, List<SearchHit> products) {
+    // NR-214: shoppers see a plain message; the exception goes to the log only.
+    static final String UNAVAILABLE_MESSAGE =
+            "Sorry, the AI assistant isn't available right now. The matching products are shown below.";
+    static final String NO_ANSWER_MESSAGE =
+            "I couldn't put together an answer from these products. Try rephrasing your question.";
+
+    /**
+     * NR-213: {@code ok} is false when no real answer was produced (LLM down, error,
+     * empty reply). Callers must not cache a result that is not ok.
+     */
+    public record RagResult(String text, boolean ok) {
+        static RagResult success(String text) { return new RagResult(text, true); }
+        static RagResult failure(String text) { return new RagResult(text, false); }
+    }
+
+    public RagResult answer(String question, List<SearchHit> products) {
         try {
             String prompt = buildPrompt(question, products);
 
@@ -99,20 +114,24 @@ public class RagService {
             if (response.statusCode() == 200) {
                 JsonNode json = objectMapper.readTree(response.body());
                 String answer = json.path("response").asText("").trim();
+                if (answer.isBlank()) {
+                    log.warn("RAG: empty LLM reply for question '{}'", question);
+                    return RagResult.failure(NO_ANSWER_MESSAGE);
+                }
                 log.info("RAG answer generated for question: {}", question);
-                return answer.isBlank() ? "I could not generate an answer based on the available products." : answer;
+                return RagResult.success(answer);
             } else {
                 log.warn("Ollama returned status {} for RAG request", response.statusCode());
-                return "Could not generate an answer at this time.";
+                return RagResult.failure(UNAVAILABLE_MESSAGE);
             }
 
         } catch (Exception e) {
-            log.error("RAG failed for question '{}': {}", question, e.getMessage());
-            return "Could not generate an answer: " + e.getMessage();
+            log.error("RAG failed for question '{}'", question, e);
+            return RagResult.failure(UNAVAILABLE_MESSAGE);
         }
     }
 
-    public String compare(List<SearchHit> products) {
+    public RagResult compare(List<SearchHit> products) {
         try {
             String prompt = buildComparePrompt(products);
 
@@ -138,13 +157,15 @@ public class RagService {
 
             if (response.statusCode() == 200) {
                 JsonNode json = objectMapper.readTree(response.body());
-                return json.path("response").asText("").trim();
+                String text = json.path("response").asText("").trim();
+                return text.isBlank() ? RagResult.failure(NO_ANSWER_MESSAGE) : RagResult.success(text);
             }
-            return "Could not generate comparison.";
+            log.warn("Ollama returned status {} for comparison request", response.statusCode());
+            return RagResult.failure(UNAVAILABLE_MESSAGE);
 
         } catch (Exception e) {
-            log.error("Comparison failed: {}", e.getMessage());
-            return "Could not generate comparison: " + e.getMessage();
+            log.error("Comparison failed", e);
+            return RagResult.failure(UNAVAILABLE_MESSAGE);
         }
     }
 

@@ -20,6 +20,7 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 @RestController
@@ -321,19 +322,28 @@ public class SearchController {
 
             SearchResponse searchResponse = searchService.search(req);
 
-            // autoFilters changes which products the answer is built from (NR-209).
-            // The broader incomplete-key issue (category/price/mode) is tracked separately.
-            String ragCacheKey = q + ":" + compare + ":" + autoFilters;
+            List<SearchResponse.SearchHit> hits = searchResponse.getHits();
+            boolean doCompare = compare && hits.size() > 1;
+            // NR-215: key on the products the answer is built from (top 5 for
+            // compare, top 8 for answer — what RagService actually sends).
+            List<String> answerIds = hits.stream()
+                    .limit(doCompare ? 5 : 8)
+                    .map(SearchResponse.SearchHit::getProductId)
+                    .toList();
+            String ragCacheKey = CacheService.ragKey(q, doCompare, answerIds);
             String answer = cacheService.getRagAnswer(ragCacheKey);
             boolean fromCache = answer != null;
+            boolean answerOk = true;
 
             if (!fromCache) {
-                if (compare && searchResponse.getHits().size() > 1) {
-                    answer = ragService.compare(searchResponse.getHits());
-                } else {
-                    answer = ragService.answer(q, searchResponse.getHits());
-                }
-                cacheService.putRagAnswer(ragCacheKey, answer);
+                RagService.RagResult rag = doCompare
+                        ? ragService.compare(hits)
+                        : ragService.answer(q, hits);
+                answer = rag.text();
+                answerOk = rag.ok();
+                // NR-213: never cache a failure — it would be served to everyone
+                // asking the same thing for the whole TTL, even after recovery.
+                if (answerOk) cacheService.putRagAnswer(ragCacheKey, answer);
             }
 
             Map<String, Object> result = new HashMap<>();
@@ -341,6 +351,7 @@ public class SearchController {
             result.put("answer", answer);
             result.put("mode", compare ? "comparison" : "answer");
             result.put("cached", fromCache);
+            result.put("answerOk", answerOk);
             result.put("products", searchResponse.getHits());
             result.put("total", searchResponse.getTotal());
             result.put("tookMs", searchResponse.getTookMs());

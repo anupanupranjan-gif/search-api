@@ -45,7 +45,7 @@ public class SearchRequest {
     public String getSessionId() { return sessionId; }
     public void setSessionId(String sessionId) { this.sessionId = sessionId; }
 
-    // NR-TBD: rating floor (explicit, or extracted from "4 stars and up"), and
+    // NR-209: rating floor (explicit, or extracted from "4 stars and up"), and
     // whether NexaRank's query-extracted filters may be applied at all — false
     // when the shopper removed an auto-applied filter chip in the UI.
     private Double minRating;

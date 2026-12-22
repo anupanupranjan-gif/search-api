@@ -104,7 +104,7 @@ public class SearchService {
 
     public com.search.api.model.SearchResponse search(com.search.api.model.SearchRequest req) throws Exception {
         long start = System.currentTimeMillis();
-        // NR-TBD: snapshot before enrichment mutates req (query text, auto filters),
+        // NR-209: snapshot before enrichment mutates req (query text, auto filters),
         // so a zero-result auto-filtered search can be re-run exactly as asked.
         final com.search.api.model.SearchRequest originalReq = req.copy();
 
@@ -171,7 +171,7 @@ public class SearchService {
             }
         }
 
-        // NR-TBD: NexaRank's FILTER_EXTRACTION turned phrases like "under $100" into
+        // NR-209: NexaRank's FILTER_EXTRACTION turned phrases like "under $100" into
         // structured filters — apply them unless the shopper switched them off.
         Map<String, Object> appliedFilters = (!isMatchAll && req.isAutoFilters() && enriched.hasExtractedFilters())
                 ? applyExtractedFilters(req, enriched)
@@ -188,7 +188,7 @@ public class SearchService {
                 };
         List<SearchHit> hits = result.hits();
 
-        // NR-TBD: auto-applied filters that leave nothing to show are worse than no
+        // NR-209: auto-applied filters that leave nothing to show are worse than no
         // filters — re-run once without them (and don't cache the empty result, or
         // later cache hits would skip this relaxation).
         if (appliedFilters != null && result.totalHits() == 0) {
@@ -241,7 +241,7 @@ public class SearchService {
     }
 
     /**
-     * NR-TBD: copies NexaRank-extracted filters onto the request, never overriding
+     * NR-209: copies NexaRank-extracted filters onto the request, never overriding
      * a filter the shopper set explicitly. Field names come from NexaRank's
      * facet_config for this project; only the fields this index actually has
      * are applied. Returns what was applied (UI chip data), or null if nothing.

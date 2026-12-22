@@ -46,7 +46,7 @@ public class SearchResponse {
     public boolean isRecovered() { return recovered; }
     public void setRecovered(boolean recovered) { this.recovered = recovered; }
 
-    // NR-TBD: filters NexaRank extracted from the query text and this search
+    // NR-209: filters NexaRank extracted from the query text and this search
     // actually applied (e.g. {"maxPrice": 100.0, "brand": "Columbia"}), so the
     // UI can show them as removable chips. Null when none were applied.
     private Map<String, Object> appliedFilters;

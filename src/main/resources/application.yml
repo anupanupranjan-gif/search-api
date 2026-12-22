@@ -54,7 +54,7 @@ logging:
   level:
     com.search.api: INFO
     co.elastic: WARN
-# NR-TBD: /ask sends the shopper's question straight to search (NexaRank extracts
+# NR-209: /ask sends the shopper's question straight to search (NexaRank extracts
 # filters from it). true restores the old local LLM query expansion first.
 ask:
   local-rewrite: ${ASK_LOCAL_REWRITE:false}
@@ -92,7 +92,7 @@ nexarank:
   # all, and those calls fall back to nexarank-api's anonymous/default scope.
   api-key: ${NEXARANK_API_KEY:}
   cache-ttl-seconds: ${NEXARANK_CACHE_TTL:30}
-  # NR-TBD: how long the SDK waits for enrich(). Was the SDK's 5s default; with
+  # NR-209: how long the SDK waits for enrich(). Was the SDK's 5s default; with
   # LLM_CATEGORY_INFERENCE enabled on gemma3:1b, enrich takes ~4-6s, and a timeout
   # silently drops ALL enrichment (extracted filters and merch rules) for that search.
   read-timeout-ms: ${NEXARANK_READ_TIMEOUT_MS:15000}

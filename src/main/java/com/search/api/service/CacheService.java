@@ -36,7 +36,7 @@ public class CacheService {
 
     // ── Search results cache ──────────────────────────────────────────────────
 
-    // appliedFilters (NR-TBD) is null on entries written before it existed — Jackson
+    // appliedFilters (NR-209) is null on entries written before it existed — Jackson
     // leaves a missing record component null, so old entries still deserialize.
     public record CachedSearch(List<SearchResponse.SearchHit> hits, Map<String, Object> facets, long totalHits,
                                Map<String, Object> appliedFilters) {}

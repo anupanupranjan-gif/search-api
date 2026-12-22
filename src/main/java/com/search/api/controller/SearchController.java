@@ -300,7 +300,7 @@ public class SearchController {
         }
 
         try {
-            // NR-TBD: send the shopper's own question to search (and so to NexaRank),
+            // NR-209: send the shopper's own question to search (and so to NexaRank),
             // not a local LLM expansion of it. NexaRank's FILTER_EXTRACTION turns
             // "under $100" into a real price filter, and merch rules match what the
             // shopper actually typed instead of a model-generated keyword list —
@@ -321,7 +321,7 @@ public class SearchController {
 
             SearchResponse searchResponse = searchService.search(req);
 
-            // autoFilters changes which products the answer is built from (NR-TBD).
+            // autoFilters changes which products the answer is built from (NR-209).
             // The broader incomplete-key issue (category/price/mode) is tracked separately.
             String ragCacheKey = q + ":" + compare + ":" + autoFilters;
             String answer = cacheService.getRagAnswer(ragCacheKey);

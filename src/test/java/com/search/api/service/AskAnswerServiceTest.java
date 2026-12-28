@@ -141,6 +141,16 @@ class AskAnswerServiceTest {
         verifyNoInteractions(rag);
     }
 
+    @Test
+    void parsesBatchIds() {
+        assertEquals(List.of("A1", "B2"), AskAnswerService.parseBatchIds(" A1, ,B2,A1 "));
+        String fifty = String.join(",", java.util.stream.IntStream.range(0, 50).mapToObj(i -> "P" + i).toList());
+        assertEquals(50, AskAnswerService.parseBatchIds(fifty).size());
+        for (String bad : new String[]{null, "", " , ", fifty + ",P50", "A1,../x", "A1,a b"}) {
+            assertThrows(AskAnswerService.InvalidAskRequestException.class, () -> AskAnswerService.parseBatchIds(bad), String.valueOf(bad));
+        }
+    }
+
     private void call(String q, List<String> ids, boolean compare) {
         try {
             service.answer(q, ids, compare);

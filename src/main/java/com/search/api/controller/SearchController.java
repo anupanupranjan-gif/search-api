@@ -401,6 +401,26 @@ public class SearchController {
         }
     }
 
+    /**
+     * NR-232: several products in one call (one Elasticsearch multi-get), in the order
+     * asked, unknown IDs left out. Lets a GraphQL BFF batch N product lookups into one
+     * request instead of N calls to {@code /products/{id}} (the N+1 problem).
+     */
+    @GetMapping("/products")
+    public ResponseEntity<?> getProducts(@RequestParam(required = false) String ids) {
+        try {
+            var list = AskAnswerService.parseBatchIds(ids);
+            var hits = searchService.getByIds(list);
+            log.info("Batch product lookup: requested={} found={}", list.size(), hits.size());
+            return ResponseEntity.ok(Map.of("products", hits));
+        } catch (AskAnswerService.InvalidAskRequestException e) {
+            return ResponseEntity.badRequest().body(ErrorResponse.of("BAD_REQUEST", e.getMessage()));
+        } catch (Exception e) {
+            log.error("Batch product lookup failed: {}", e.getMessage(), e);
+            return ResponseEntity.internalServerError().body(ErrorResponse.of("LOOKUP_FAILED", "Product lookup failed"));
+        }
+    }
+
     @GetMapping("/products/{id}")
     public ResponseEntity<?> getProduct(@PathVariable String id) {
         try {

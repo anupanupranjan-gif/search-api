@@ -34,6 +34,32 @@ public class AskAnswerService {
     public static final int MAX_ANSWER_IDS = 8;
     public static final int MAX_COMPARE_IDS = 5;
     private static final Pattern ID_FORMAT = Pattern.compile("[A-Za-z0-9_-]{1,64}");
+    /** NR-232: most IDs one batch lookup ({@code GET /products?ids=}) accepts. */
+    public static final int MAX_BATCH_IDS = 50;
+
+    /** True when {@code id} has the catalogue's product ID shape. */
+    public static boolean isValidId(String id) {
+        return id != null && ID_FORMAT.matcher(id).matches();
+    }
+
+    /**
+     * NR-232: parse {@code ids=a,b,c} for the batch lookup. Blank entries are ignored,
+     * duplicates removed (first wins), order kept; 1..MAX_BATCH_IDS valid IDs required.
+     */
+    public static List<String> parseBatchIds(String csv) {
+        LinkedHashSet<String> unique = new LinkedHashSet<>();
+        if (csv != null) {
+            for (String raw : csv.split(",")) {
+                String id = raw.trim();
+                if (id.isEmpty()) continue;
+                if (!isValidId(id)) throw new InvalidAskRequestException("ids contains an invalid ID");
+                unique.add(id);
+            }
+        }
+        if (unique.isEmpty()) throw new InvalidAskRequestException("ids must not be empty");
+        if (unique.size() > MAX_BATCH_IDS) throw new InvalidAskRequestException("at most " + MAX_BATCH_IDS + " ids");
+        return List.copyOf(unique);
+    }
 
     /** Loads products by ID in the given order, skipping unknown IDs. */
     @FunctionalInterface
@@ -112,7 +138,7 @@ public class AskAnswerService {
         // Duplicates removed, first occurrence wins, order kept.
         LinkedHashSet<String> unique = new LinkedHashSet<>();
         for (String id : productIds) {
-            if (id == null || !ID_FORMAT.matcher(id).matches()) {
+            if (!isValidId(id)) {
                 throw new InvalidAskRequestException("productIds contains an invalid ID");
             }
             unique.add(id);

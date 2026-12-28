@@ -5,6 +5,7 @@ import com.search.api.model.ClickEvent;
 import com.search.api.model.ErrorResponse;
 import com.search.api.model.SearchRequest;
 import com.search.api.model.SearchResponse;
+import com.search.api.service.AskAnswerService;
 import com.search.api.service.CacheService;
 import com.search.api.service.ClickEventProducer;
 import com.search.api.service.QueryRewriteService;
@@ -33,6 +34,7 @@ public class SearchController {
     private final RagService ragService;
     private final CacheService cacheService;
     private final ClickEventProducer clickEventProducer;
+    private final AskAnswerService askAnswerService;
 
     @Value("${nexarank.api.base-url:http://nexarank-api.default.svc.cluster.local/api/v1}")
     private String nexarankBaseUrl;
@@ -57,13 +59,15 @@ public class SearchController {
                             RagService ragService,
                             CacheService cacheService,
                             ClickEventProducer clickEventProducer,
-                            MetricsConfig metricsConfig) {
+                            MetricsConfig metricsConfig,
+                            AskAnswerService askAnswerService) {
         this.searchService = searchService;
         this.queryRewriteService = queryRewriteService;
         this.ragService = ragService;
         this.cacheService = cacheService;
         this.clickEventProducer = clickEventProducer;
         this.searchLatencyTimer = metricsConfig.getSearchLatencyTimer();
+        this.askAnswerService = askAnswerService;
     }
 
     @GetMapping("/search")
@@ -364,6 +368,36 @@ public class SearchController {
             log.error("Ask failed for question='{}': {}", q, e.getMessage(), e);
             return ResponseEntity.internalServerError()
                     .body(ErrorResponse.of("ASK_FAILED", "Ask failed"));
+        }
+    }
+
+    /** NR-245 request body. {@code compare} is optional (default false). */
+    public record AskAnswerBody(String question, List<String> productIds, Boolean compare) {}
+
+    /**
+     * NR-245: Ask AI about products the caller already has (e.g. from a search it
+     * just ran). No second search and no NexaRank enrich — unlike {@code GET /ask}.
+     */
+    @PostMapping("/ask/answer")
+    public ResponseEntity<?> askAnswer(@RequestBody(required = false) AskAnswerBody body) {
+        if (body == null) {
+            return ResponseEntity.badRequest().body(ErrorResponse.of("BAD_REQUEST", "a JSON body is required"));
+        }
+        try {
+            var r = askAnswerService.answer(body.question(), body.productIds(), Boolean.TRUE.equals(body.compare()));
+            Map<String, Object> result = new HashMap<>();
+            result.put("question", r.question());
+            result.put("answer", r.answer());
+            result.put("answerOk", r.answerOk());
+            result.put("cached", r.cached());
+            result.put("mode", r.mode());
+            result.put("productIds", r.productIds());
+            return ResponseEntity.ok(result);
+        } catch (AskAnswerService.InvalidAskRequestException e) {
+            return ResponseEntity.badRequest().body(ErrorResponse.of("BAD_REQUEST", e.getMessage()));
+        } catch (Exception e) {
+            log.error("Ask by IDs failed: {}", e.getMessage(), e);
+            return ResponseEntity.internalServerError().body(ErrorResponse.of("ASK_FAILED", "Ask failed"));
         }
     }
 

@@ -724,9 +724,39 @@ public class SearchService {
         var response = esClient.get(g -> g.index(INDEX).id(id), Map.class);
         if (!response.found()) return null;
 
+        @SuppressWarnings("unchecked")
         Map<String, Object> src = response.source();
         if (src == null) return null;
+        return toHit(id, src);
+    }
 
+    /**
+     * NR-245: several products in ONE Elasticsearch round trip (multi-get), in the
+     * order given. Unknown IDs are skipped. {@code product_vector} is excluded at the
+     * source — callers of this method (Ask AI) never need the 384 floats.
+     */
+    public List<SearchHit> getByIds(List<String> ids) throws Exception {
+        if (ids.isEmpty()) return List.of();
+        var response = esClient.mget(m -> m.index(INDEX).ids(ids).sourceExcludes("product_vector"), Map.class);
+
+        Map<String, SearchHit> found = new HashMap<>();
+        for (var item : response.docs()) {
+            if (!item.isResult()) continue;           // per-document error: treat as not found
+            var result = item.result();
+            if (!result.found() || result.source() == null) continue;
+            @SuppressWarnings("unchecked")
+            Map<String, Object> src = result.source();
+            found.put(result.id(), toHit(result.id(), src));
+        }
+        List<SearchHit> ordered = new ArrayList<>(found.size());
+        for (String id : ids) {
+            SearchHit hit = found.get(id);
+            if (hit != null) ordered.add(hit);
+        }
+        return ordered;
+    }
+
+    private SearchHit toHit(String id, Map<String, Object> src) {
         SearchHit sh = new SearchHit();
         sh.setProductId(id);
         sh.setScore(1.0f);

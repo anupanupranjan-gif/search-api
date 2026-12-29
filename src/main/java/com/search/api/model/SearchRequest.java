@@ -56,13 +56,19 @@ public class SearchRequest {
     public boolean isAutoFilters() { return autoFilters; }
     public void setAutoFilters(boolean autoFilters) { this.autoFilters = autoFilters; }
 
+    // NR-247: result order (default relevance).
+    private SortOrder sort = SortOrder.RELEVANT;
+
+    public SortOrder getSort() { return sort; }
+    public void setSort(SortOrder sort) { this.sort = sort == null ? SortOrder.RELEVANT : sort; }
+
     /** Shallow copy, used to re-run a search without auto-applied filters. */
     public SearchRequest copy() {
         SearchRequest c = new SearchRequest();
         c.query = query; c.mode = mode; c.category = category; c.brand = brand;
         c.minPrice = minPrice; c.maxPrice = maxPrice; c.page = page; c.size = size;
         c.selectedFacets = selectedFacets; c.sessionId = sessionId;
-        c.minRating = minRating; c.autoFilters = autoFilters;
+        c.minRating = minRating; c.autoFilters = autoFilters; c.sort = sort;
         return c;
     }
 }

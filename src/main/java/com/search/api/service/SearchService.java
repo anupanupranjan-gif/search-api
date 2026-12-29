@@ -74,6 +74,10 @@ public class SearchService {
     // matches Elastic's own RRF default. Bounded to the top rrfWindowSize candidates
     // per channel — pages beyond that window return short/empty, the same accepted
     // "cheap, page-bounded, not globally correct" tradeoff already used by diversity.
+    // NR-247: how many relevant candidates a price/rating/recommended sort re-orders.
+    @Value("${search.sort.window-size:200}")
+    private int sortWindowSize;
+
     @Value("${search.hybrid.rrf.window-size:100}")
     private int rrfWindowSize;
 
@@ -126,13 +130,14 @@ public class SearchService {
         String cacheKey = cacheService.searchKey(req.getQuery(), req.getMode(),
                 req.getCategory(), req.getBrand(), req.getMinPrice(), req.getMaxPrice(),
                 req.getMinRating(), req.isAutoFilters(), req.getPage(),
-                facetSignature, rulesVersion);
+                facetSignature, rulesVersion, req.getSort().param());
         CacheService.CachedSearch cached = cacheService.getSearchResults(cacheKey);
         if (cached != null) {
             long took = System.currentTimeMillis() - start;
             log.info("Cache HIT [{}] query='{}' took={}ms", req.getMode(), req.getQuery(), took);
             com.search.api.model.SearchResponse cachedResponse = new com.search.api.model.SearchResponse(
                     cached.totalHits(), req.getPage(), req.getSize(), req.getMode() + ":cached", took, cached.hits());
+            cachedResponse.setSort(req.getSort().param());
             cachedResponse.setFacets(cached.facets());
             cachedResponse.setAppliedFilters(cached.appliedFilters());
             return cachedResponse;
@@ -228,13 +233,17 @@ public class SearchService {
                 : cacheService.searchKey(originalReq.getQuery(), originalReq.getMode(),
                     originalReq.getCategory(), originalReq.getBrand(), originalReq.getMinPrice(),
                     originalReq.getMaxPrice(), originalReq.getMinRating(), originalReq.isAutoFilters(),
-                    originalReq.getPage(), facetSignature, writeRulesVersion);
+                    originalReq.getPage(), facetSignature, writeRulesVersion, originalReq.getSort().param());
         cacheService.putSearchResults(writeCacheKey, hits, result.facets(), result.totalHits(), appliedFilters);
 
-        List<SearchHit> responseHits = applyPersonalization(hits, finalEnriched);
+        // NR-247: personalization is a relevance nudge — it would undo a price/rating order.
+        List<SearchHit> responseHits = req.getSort().isRelevance()
+                ? applyPersonalization(hits, finalEnriched)
+                : hits;
 
         com.search.api.model.SearchResponse searchResponse = new com.search.api.model.SearchResponse(
                 result.totalHits(), req.getPage(), req.getSize(), req.getMode(), took, responseHits);
+        searchResponse.setSort(req.getSort().param());
         searchResponse.setFacets(result.facets());
         searchResponse.setAppliedFilters(appliedFilters);
         return searchResponse;
@@ -296,9 +305,12 @@ public class SearchService {
                 : new MatchAllQuery.Builder().build()._toQuery();
 
         Map<String, Aggregation> aggs = facetAggregationBuilder.buildAggregations(facetConfigs);
+        // NR-247: no relevance here (category browsing), so the engine sorts the whole
+        // filtered set and paging is exact.
         SearchRequest esReq = SearchRequest.of(r -> r
                 .index(INDEX)
                 .query(finalQuery)
+                .sort(ResultSorter.esSort(req.getSort()))
                 .from(req.getPage() * req.getSize())
                 .size(req.getSize())
                 .aggregations(aggs)
@@ -377,6 +389,11 @@ public class SearchService {
                 : bm25Hits.size();
 
         List<SearchHit> fused = fuseRrf(bm25Hits, knnHits, rrfRankConstant, req.getSize());
+        if (!req.getSort().isRelevance()) {
+            // NR-247: the fused list IS the relevant set; sort it and page. No pins and
+            // no diversity: both are relevance features that would break the order.
+            return sortedPage(fused, req, facets);
+        }
         if (enriched != null && enriched.hasPins()) {
             fused = applyPinsPostFusion(fused, enriched);
         }
@@ -482,8 +499,10 @@ public class SearchService {
         float[] queryVector = embed(req.getQuery());
         Query filterQuery   = buildFilterQuery(req);
 
-        int fetchSize  = effectiveFetchSize(req.getSize(), enriched);
-        int k          = Math.min(fetchSize, vectorK);
+        boolean sorted = !req.getSort().isRelevance();
+        // NR-247: a sorted request fetches the whole relevant set (sortWindowSize) once.
+        int fetchSize  = sorted ? sortWindowSize : effectiveFetchSize(req.getSize(), enriched);
+        int k          = sorted ? sortWindowSize : Math.min(fetchSize, vectorK);
         int candidates = Math.max(k * 3, vectorCandidates);
 
         final Query finalFilter = filterQuery;
@@ -509,6 +528,7 @@ public class SearchService {
         // FunctionScore/PinnedQuery wrappers used elsewhere. Diversity still applies —
         // it's a post-hit-list trim, independent of how the candidates were retrieved.
         SearchResult result = executeSearch(esReq, facetConfigs);
+        if (sorted) return sortedPage(result.hits(), req, result.facets());
         return applyDiversity(result, enriched, req.getSize());
     }
 
@@ -524,21 +544,47 @@ public class SearchService {
                 ? BoolQuery.of(b -> b.must(bm25Query).filter(filterQuery))._toQuery()
                 : bm25Query;
 
-        // Apply NexaRank rules
-        Query finalQuery = nexaRankEnricher.applyEnrichment(baseQuery, enriched);
+        boolean sorted = !req.getSort().isRelevance();
+        // Apply NexaRank rules. NR-247: a sorted request uses BOOST/BURY only (they decide
+        // which products are relevant enough to be in the set), not PIN (a position).
+        Query finalQuery = sorted
+                ? nexaRankEnricher.applyScoring(baseQuery, enriched)
+                : nexaRankEnricher.applyEnrichment(baseQuery, enriched);
 
         Map<String, Aggregation> aggs = facetAggregationBuilder.buildAggregations(facetConfigs);
-        int fetchSize = effectiveFetchSize(req.getSize(), enriched);
+        int fetchSize = sorted ? sortWindowSize : effectiveFetchSize(req.getSize(), enriched);
+        int from = sorted ? 0 : req.getPage() * req.getSize();
         SearchRequest esReq = SearchRequest.of(r -> r
                 .index(INDEX)
                 .query(finalQuery)
-                .from(req.getPage() * req.getSize())
+                .from(from)
                 .size(fetchSize)
                 .aggregations(aggs)
         );
 
         SearchResult result = executeSearch(esReq, facetConfigs);
+        if (sorted) return sortedPage(result.hits(), req, result.facets());
         return applyDiversity(result, enriched, req.getSize());
+    }
+
+    // ── NR-247: sorted page out of the top relevant set ──────────────────────
+
+    /**
+     * Sorts the top {@code sortWindowSize} relevant candidates by the requested order and
+     * returns the requested page. total = size of that set, so paging is exact within it:
+     * page 2 of price_asc is never cheaper than page 1. Facet counts still describe every
+     * match (they come from the aggregation, not from this set).
+     */
+    private SearchResult sortedPage(List<SearchHit> relevanceOrdered, com.search.api.model.SearchRequest req,
+                                    Map<String, Object> facets) {
+        List<SearchHit> set = relevanceOrdered.size() > sortWindowSize
+                ? relevanceOrdered.subList(0, sortWindowSize) : relevanceOrdered;
+        List<SearchHit> sorted = ResultSorter.sort(set, req.getSort());
+        int from = req.getPage() * req.getSize();
+        List<SearchHit> page = from < sorted.size()
+                ? new ArrayList<>(sorted.subList(from, Math.min(from + req.getSize(), sorted.size())))
+                : new ArrayList<>();
+        return new SearchResult(page, facets, sorted.size());
     }
 
     // ── Diversity: cheap per-page over-fetch + trim ───────────────────────────

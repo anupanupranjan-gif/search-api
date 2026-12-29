@@ -141,9 +141,11 @@ public class CacheService {
 
     public String searchKey(String q, String mode, String category, String brand,
                             Double minPrice, Double maxPrice, Double minRating, boolean autoFilters,
-                            int page, String facetSignature, String rulesVersion) {
-        return String.format("%s:%s:%s:%s:%s:%s:%s:%s:%d:%s:%s",
-                q, mode,
+                            int page, String facetSignature, String rulesVersion, String sort) {
+        // NR-247: sort is part of the key — a price-sorted page must never be served
+        // for a relevance request (or the other way round).
+        return String.format("%s:%s:%s:%s:%s:%s:%s:%s:%s:%d:%s:%s",
+                q, mode, sort != null ? sort : "relevant",
                 category != null ? category : "",
                 brand != null ? brand : "",
                 minPrice != null ? minPrice : "",

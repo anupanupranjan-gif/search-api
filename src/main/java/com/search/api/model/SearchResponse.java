@@ -53,6 +53,12 @@ public class SearchResponse {
     // True when the auto-applied filters returned nothing and were dropped.
     private boolean autoFiltersRelaxed;
 
+    // NR-247: the order actually used ("relevant", "price_asc", ...).
+    private String sort = "relevant";
+
+    public String getSort() { return sort; }
+    public void setSort(String sort) { this.sort = sort; }
+
     public Map<String, Object> getAppliedFilters() { return appliedFilters; }
     public void setAppliedFilters(Map<String, Object> appliedFilters) { this.appliedFilters = appliedFilters; }
     public boolean isAutoFiltersRelaxed() { return autoFiltersRelaxed; }

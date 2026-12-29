@@ -84,6 +84,7 @@ public class SearchController {
             @RequestParam(required = false) String sessionId,
             @RequestParam(required = false) Double minRating,
             @RequestParam(defaultValue = "true") boolean autoFilters,
+            @RequestParam(required = false) String sort,
             @RequestParam java.util.Map<String, String> allParams
     ) {
         if (q == null || q.isBlank()) {
@@ -93,6 +94,12 @@ public class SearchController {
         if (!mode.equals("hybrid") && !mode.equals("vector") && !mode.equals("keyword")) {
             return ResponseEntity.badRequest()
                     .body(ErrorResponse.of("BAD_REQUEST", "mode must be one of: hybrid, vector, keyword"));
+        }
+        final com.search.api.model.SortOrder sortOrder;
+        try {
+            sortOrder = com.search.api.model.SortOrder.parse(sort);
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.badRequest().body(ErrorResponse.of("BAD_REQUEST", e.getMessage()));
         }
         final int effectiveSize = Math.min(size, 100);
         final String finalQuery = rewrite && !q.trim().equals("*")
@@ -122,6 +129,7 @@ public class SearchController {
                 req.setSessionId(sessionId);
                 req.setMinRating(minRating);
                 req.setAutoFilters(autoFilters);
+                req.setSort(sortOrder);
 
                 SearchResponse response = searchService.search(req);
                 if (rewrittenQuery != null) {
@@ -148,6 +156,7 @@ public class SearchController {
                             retryReq.setBrand(brand);
                             retryReq.setMinPrice(minPrice);
                             retryReq.setMaxPrice(maxPrice);
+                            retryReq.setSort(sortOrder);
                             retryReq.setPage(page);
                             retryReq.setSize(effectiveSize);
                             retryReq.setSelectedFacets(selectedFacets);

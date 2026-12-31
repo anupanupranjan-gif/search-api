@@ -11,6 +11,10 @@ import org.springframework.stereotype.Service;
 
 import java.util.List;
 import java.util.Map;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.HexFormat;
 import java.util.concurrent.TimeUnit;
 
 @Service
@@ -36,7 +40,10 @@ public class CacheService {
 
     // ── Search results cache ──────────────────────────────────────────────────
 
-    public record CachedSearch(List<SearchResponse.SearchHit> hits, Map<String, Object> facets, long totalHits) {}
+    // appliedFilters (NR-209) is null on entries written before it existed — Jackson
+    // leaves a missing record component null, so old entries still deserialize.
+    public record CachedSearch(List<SearchResponse.SearchHit> hits, Map<String, Object> facets, long totalHits,
+                               Map<String, Object> appliedFilters) {}
 
     public CachedSearch getSearchResults(String key) {
         try {
@@ -50,9 +57,10 @@ public class CacheService {
         }
     }
 
-    public void putSearchResults(String key, List<SearchResponse.SearchHit> hits, Map<String, Object> facets, long totalHits) {
+    public void putSearchResults(String key, List<SearchResponse.SearchHit> hits, Map<String, Object> facets, long totalHits,
+                                 Map<String, Object> appliedFilters) {
         try {
-            String val = objectMapper.writeValueAsString(new CachedSearch(hits, facets, totalHits));
+            String val = objectMapper.writeValueAsString(new CachedSearch(hits, facets, totalHits, appliedFilters));
             redis.opsForValue().set("search:" + key, val, searchTtl, TimeUnit.SECONDS);
             log.debug("Cache SET search: {} (TTL {}s)", key, searchTtl);
         } catch (Exception e) {
@@ -91,10 +99,29 @@ public class CacheService {
 
     // ── RAG answer cache ──────────────────────────────────────────────────────
 
+    /**
+     * NR-215: an answer depends only on the question, answer-vs-compare, and the
+     * exact products handed to the LLM. Keying on those product IDs (instead of
+     * the request params) covers category, price, mode, autoFilters, merch rules
+     * and tenant without listing each one, and can't serve an answer about a
+     * different set of products. SHA-256 instead of String.hashCode() to avoid
+     * 32-bit collisions between unrelated questions.
+     */
+    public static String ragKey(String question, boolean compare, List<String> productIds) {
+        String raw = "v2|" + (compare ? "compare" : "answer") + "|" + question.trim()
+                + "|" + String.join(",", productIds);
+        try {
+            byte[] d = MessageDigest.getInstance("SHA-256").digest(raw.getBytes(StandardCharsets.UTF_8));
+            return HexFormat.of().formatHex(d);
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
     public String getRagAnswer(String key) {
         try {
-            String val = redis.opsForValue().get("rag:" + key.hashCode());
-            if (val != null) log.info("Cache HIT RAG: {}", key.substring(0, Math.min(50, key.length())));
+            String val = redis.opsForValue().get("rag:" + key);
+            if (val != null) log.info("Cache HIT RAG: {}", key.substring(0, 12));
             return val;
         } catch (Exception e) {
             log.warn("Cache read error for RAG key: {}", e.getMessage());
@@ -104,7 +131,7 @@ public class CacheService {
 
     public void putRagAnswer(String key, String answer) {
         try {
-            redis.opsForValue().set("rag:" + key.hashCode(), answer, ragTtl, TimeUnit.SECONDS);
+            redis.opsForValue().set("rag:" + key, answer, ragTtl, TimeUnit.SECONDS);
         } catch (Exception e) {
             log.warn("Cache write error for RAG key: {}", e.getMessage());
         }
@@ -113,14 +140,18 @@ public class CacheService {
     // ── Cache key builders ────────────────────────────────────────────────────
 
     public String searchKey(String q, String mode, String category, String brand,
-                            Double minPrice, Double maxPrice, int page, String facetSignature,
-                            String rulesVersion) {
-        return String.format("%s:%s:%s:%s:%s:%s:%d:%s:%s",
-                q, mode,
+                            Double minPrice, Double maxPrice, Double minRating, boolean autoFilters,
+                            int page, String facetSignature, String rulesVersion, String sort) {
+        // NR-247: sort is part of the key — a price-sorted page must never be served
+        // for a relevance request (or the other way round).
+        return String.format("%s:%s:%s:%s:%s:%s:%s:%s:%s:%d:%s:%s",
+                q, mode, sort != null ? sort : "relevant",
                 category != null ? category : "",
                 brand != null ? brand : "",
                 minPrice != null ? minPrice : "",
                 maxPrice != null ? maxPrice : "",
+                minRating != null ? minRating : "",
+                autoFilters ? "auto" : "noauto",
                 page,
                 facetSignature != null ? facetSignature : "",
                 rulesVersion != null ? rulesVersion : "").hashCode() + "";

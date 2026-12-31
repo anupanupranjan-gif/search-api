@@ -5,6 +5,7 @@ import com.search.api.model.ClickEvent;
 import com.search.api.model.ErrorResponse;
 import com.search.api.model.SearchRequest;
 import com.search.api.model.SearchResponse;
+import com.search.api.service.AskAnswerService;
 import com.search.api.service.CacheService;
 import com.search.api.service.ClickEventProducer;
 import com.search.api.service.QueryRewriteService;
@@ -20,6 +21,7 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 @RestController
@@ -32,23 +34,40 @@ public class SearchController {
     private final RagService ragService;
     private final CacheService cacheService;
     private final ClickEventProducer clickEventProducer;
+    private final AskAnswerService askAnswerService;
 
     @Value("${nexarank.api.base-url:http://nexarank-api.default.svc.cluster.local/api/v1}")
     private String nexarankBaseUrl;
     private final Timer searchLatencyTimer;
+
+    // Shared secret nexarank-api requires (NR-179) before it trusts the
+    // X-Tenant-Id/X-Project-Id headers on these direct calls. Without it every
+    // search-event / zero-result / recovery call was rejected with 403.
+    @Value("${nexarank.api-key:}")
+    private String nexarankApiKey;
+
+    // NR-59 recovery waits on an LLM call in nexarank-api; 3s was shorter than
+    // gemma3:1b takes, so recovery could never return a suggestion.
+    @Value("${nexarank.recovery-timeout-ms:8000}")
+    private long recoveryTimeoutMs;
+
+    @Value("${ask.local-rewrite:false}")
+    private boolean askLocalRewrite;
 
     public SearchController(SearchService searchService,
                             QueryRewriteService queryRewriteService,
                             RagService ragService,
                             CacheService cacheService,
                             ClickEventProducer clickEventProducer,
-                            MetricsConfig metricsConfig) {
+                            MetricsConfig metricsConfig,
+                            AskAnswerService askAnswerService) {
         this.searchService = searchService;
         this.queryRewriteService = queryRewriteService;
         this.ragService = ragService;
         this.cacheService = cacheService;
         this.clickEventProducer = clickEventProducer;
         this.searchLatencyTimer = metricsConfig.getSearchLatencyTimer();
+        this.askAnswerService = askAnswerService;
     }
 
     @GetMapping("/search")
@@ -63,6 +82,9 @@ public class SearchController {
             @RequestParam(defaultValue = "20") int size,
             @RequestParam(defaultValue = "false") boolean rewrite,
             @RequestParam(required = false) String sessionId,
+            @RequestParam(required = false) Double minRating,
+            @RequestParam(defaultValue = "true") boolean autoFilters,
+            @RequestParam(required = false) String sort,
             @RequestParam java.util.Map<String, String> allParams
     ) {
         if (q == null || q.isBlank()) {
@@ -72,6 +94,12 @@ public class SearchController {
         if (!mode.equals("hybrid") && !mode.equals("vector") && !mode.equals("keyword")) {
             return ResponseEntity.badRequest()
                     .body(ErrorResponse.of("BAD_REQUEST", "mode must be one of: hybrid, vector, keyword"));
+        }
+        final com.search.api.model.SortOrder sortOrder;
+        try {
+            sortOrder = com.search.api.model.SortOrder.parse(sort);
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.badRequest().body(ErrorResponse.of("BAD_REQUEST", e.getMessage()));
         }
         final int effectiveSize = Math.min(size, 100);
         final String finalQuery = rewrite && !q.trim().equals("*")
@@ -99,6 +127,9 @@ public class SearchController {
                 req.setSize(effectiveSize);
                 req.setSelectedFacets(selectedFacets);
                 req.setSessionId(sessionId);
+                req.setMinRating(minRating);
+                req.setAutoFilters(autoFilters);
+                req.setSort(sortOrder);
 
                 SearchResponse response = searchService.search(req);
                 if (rewrittenQuery != null) {
@@ -125,10 +156,13 @@ public class SearchController {
                             retryReq.setBrand(brand);
                             retryReq.setMinPrice(minPrice);
                             retryReq.setMaxPrice(maxPrice);
+                            retryReq.setSort(sortOrder);
                             retryReq.setPage(page);
                             retryReq.setSize(effectiveSize);
                             retryReq.setSelectedFacets(selectedFacets);
                             retryReq.setSessionId(sessionId);
+                            retryReq.setMinRating(minRating);
+                            retryReq.setAutoFilters(autoFilters);
 
                             SearchResponse retryResponse = searchService.search(retryReq);
                             if (retryResponse.getTotal() > 0) {
@@ -167,6 +201,7 @@ public class SearchController {
                         .header("Content-Type", "application/json")
                         .header("X-Tenant-Id", "default")
                         .header("X-Project-Id", "main")
+                        .header("X-Api-Key", nexarankApiKey)
                         .POST(java.net.http.HttpRequest.BodyPublishers.ofString(seJson))
                         .build();
                     httpClient.sendAsync(seReq, java.net.http.HttpResponse.BodyHandlers.ofString());
@@ -183,6 +218,7 @@ public class SearchController {
                             .header("Content-Type", "application/json")
                             .header("X-Tenant-Id", "default")
                             .header("X-Project-Id", "main")
+                            .header("X-Api-Key", nexarankApiKey)
                             .POST(java.net.http.HttpRequest.BodyPublishers.ofString(zrJson))
                             .build();
                         httpClient.sendAsync(zrReq, java.net.http.HttpResponse.BodyHandlers.ofString());
@@ -217,7 +253,8 @@ public class SearchController {
                     .header("Content-Type", "application/json")
                     .header("X-Tenant-Id", "default")
                     .header("X-Project-Id", "main")
-                    .timeout(java.time.Duration.ofSeconds(3))
+                    .header("X-Api-Key", nexarankApiKey)
+                    .timeout(java.time.Duration.ofMillis(recoveryTimeoutMs))
                     .POST(java.net.http.HttpRequest.BodyPublishers.ofString(reqJson))
                     .build();
             java.net.http.HttpResponse<String> resp = httpClient.send(req, java.net.http.HttpResponse.BodyHandlers.ofString());
@@ -268,7 +305,8 @@ public class SearchController {
             @RequestParam(required = false) String category,
             @RequestParam(required = false) Double minPrice,
             @RequestParam(required = false) Double maxPrice,
-            @RequestParam(defaultValue = "false") boolean compare
+            @RequestParam(defaultValue = "false") boolean compare,
+            @RequestParam(defaultValue = "true") boolean autoFilters
     ) {
         if (q == null || q.isBlank()) {
             return ResponseEntity.badRequest()
@@ -276,7 +314,13 @@ public class SearchController {
         }
 
         try {
-            String searchQuery = queryRewriteService.rewrite(q);
+            // NR-209: send the shopper's own question to search (and so to NexaRank),
+            // not a local LLM expansion of it. NexaRank's FILTER_EXTRACTION turns
+            // "under $100" into a real price filter, and merch rules match what the
+            // shopper actually typed instead of a model-generated keyword list —
+            // which also drifted off-topic ("waterproof socks" for a boots question).
+            // The old local rewrite is kept behind ask.local-rewrite for comparison.
+            String searchQuery = askLocalRewrite ? queryRewriteService.rewrite(q) : q;
             log.info("Ask: question='{}' -> searchQuery='{}'", q, searchQuery);
 
             SearchRequest req = new SearchRequest();
@@ -287,20 +331,32 @@ public class SearchController {
             req.setMaxPrice(maxPrice);
             req.setPage(0);
             req.setSize(10);
+            req.setAutoFilters(autoFilters);
 
             SearchResponse searchResponse = searchService.search(req);
 
-            String ragCacheKey = q + ":" + compare;
+            List<SearchResponse.SearchHit> hits = searchResponse.getHits();
+            boolean doCompare = compare && hits.size() > 1;
+            // NR-215: key on the products the answer is built from (top 5 for
+            // compare, top 8 for answer — what RagService actually sends).
+            List<String> answerIds = hits.stream()
+                    .limit(doCompare ? 5 : 8)
+                    .map(SearchResponse.SearchHit::getProductId)
+                    .toList();
+            String ragCacheKey = CacheService.ragKey(q, doCompare, answerIds);
             String answer = cacheService.getRagAnswer(ragCacheKey);
             boolean fromCache = answer != null;
+            boolean answerOk = true;
 
             if (!fromCache) {
-                if (compare && searchResponse.getHits().size() > 1) {
-                    answer = ragService.compare(searchResponse.getHits());
-                } else {
-                    answer = ragService.answer(q, searchResponse.getHits());
-                }
-                cacheService.putRagAnswer(ragCacheKey, answer);
+                RagService.RagResult rag = doCompare
+                        ? ragService.compare(hits)
+                        : ragService.answer(q, hits);
+                answer = rag.text();
+                answerOk = rag.ok();
+                // NR-213: never cache a failure — it would be served to everyone
+                // asking the same thing for the whole TTL, even after recovery.
+                if (answerOk) cacheService.putRagAnswer(ragCacheKey, answer);
             }
 
             Map<String, Object> result = new HashMap<>();
@@ -308,9 +364,12 @@ public class SearchController {
             result.put("answer", answer);
             result.put("mode", compare ? "comparison" : "answer");
             result.put("cached", fromCache);
+            result.put("answerOk", answerOk);
             result.put("products", searchResponse.getHits());
             result.put("total", searchResponse.getTotal());
             result.put("tookMs", searchResponse.getTookMs());
+            result.put("appliedFilters", searchResponse.getAppliedFilters());
+            result.put("autoFiltersRelaxed", searchResponse.isAutoFiltersRelaxed());
 
             return ResponseEntity.ok(result);
 
@@ -318,6 +377,56 @@ public class SearchController {
             log.error("Ask failed for question='{}': {}", q, e.getMessage(), e);
             return ResponseEntity.internalServerError()
                     .body(ErrorResponse.of("ASK_FAILED", "Ask failed"));
+        }
+    }
+
+    /** NR-245 request body. {@code compare} is optional (default false). */
+    public record AskAnswerBody(String question, List<String> productIds, Boolean compare) {}
+
+    /**
+     * NR-245: Ask AI about products the caller already has (e.g. from a search it
+     * just ran). No second search and no NexaRank enrich — unlike {@code GET /ask}.
+     */
+    @PostMapping("/ask/answer")
+    public ResponseEntity<?> askAnswer(@RequestBody(required = false) AskAnswerBody body) {
+        if (body == null) {
+            return ResponseEntity.badRequest().body(ErrorResponse.of("BAD_REQUEST", "a JSON body is required"));
+        }
+        try {
+            var r = askAnswerService.answer(body.question(), body.productIds(), Boolean.TRUE.equals(body.compare()));
+            Map<String, Object> result = new HashMap<>();
+            result.put("question", r.question());
+            result.put("answer", r.answer());
+            result.put("answerOk", r.answerOk());
+            result.put("cached", r.cached());
+            result.put("mode", r.mode());
+            result.put("productIds", r.productIds());
+            return ResponseEntity.ok(result);
+        } catch (AskAnswerService.InvalidAskRequestException e) {
+            return ResponseEntity.badRequest().body(ErrorResponse.of("BAD_REQUEST", e.getMessage()));
+        } catch (Exception e) {
+            log.error("Ask by IDs failed: {}", e.getMessage(), e);
+            return ResponseEntity.internalServerError().body(ErrorResponse.of("ASK_FAILED", "Ask failed"));
+        }
+    }
+
+    /**
+     * NR-232: several products in one call (one Elasticsearch multi-get), in the order
+     * asked, unknown IDs left out. Lets a GraphQL BFF batch N product lookups into one
+     * request instead of N calls to {@code /products/{id}} (the N+1 problem).
+     */
+    @GetMapping("/products")
+    public ResponseEntity<?> getProducts(@RequestParam(required = false) String ids) {
+        try {
+            var list = AskAnswerService.parseBatchIds(ids);
+            var hits = searchService.getByIds(list);
+            log.info("Batch product lookup: requested={} found={}", list.size(), hits.size());
+            return ResponseEntity.ok(Map.of("products", hits));
+        } catch (AskAnswerService.InvalidAskRequestException e) {
+            return ResponseEntity.badRequest().body(ErrorResponse.of("BAD_REQUEST", e.getMessage()));
+        } catch (Exception e) {
+            log.error("Batch product lookup failed: {}", e.getMessage(), e);
+            return ResponseEntity.internalServerError().body(ErrorResponse.of("LOOKUP_FAILED", "Product lookup failed"));
         }
     }
 

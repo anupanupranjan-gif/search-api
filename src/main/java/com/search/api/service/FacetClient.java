@@ -104,6 +104,7 @@ public class FacetClient {
                 log.info("FacetClient: fetched {} enabled facets from NexaRank", facets.size());
                 return facets;
             } else {
+                if (status == 401 || status == 403) cachedToken = null;  // re-login next call
                 log.warn("FacetClient: facets fetch returned HTTP {}: {}", status, body);
             }
         } catch (Exception e) {
@@ -148,6 +149,7 @@ public class FacetClient {
                         facets.size(), selectedFacets);
                 return facets;
             }
+            if (status == 401 || status == 403) cachedToken = null;
         } catch (Exception e) {
             log.warn("FacetClient: context-aware facet fetch failed: {}", e.getMessage());
         }
@@ -178,7 +180,9 @@ public class FacetClient {
                 // deserialization (permissions is a JSON array, not a String).
                 com.fasterxml.jackson.databind.JsonNode node = objectMapper.readTree(respBody);
                 cachedToken = node.has("token") ? node.get("token").asText() : null;
-                tokenExpiry = System.currentTimeMillis() + (23 * 60 * 60 * 1000);
+                // nexarank-api access tokens live 15 minutes (NR-120). Caching for
+                // 23h left the storefront with no facets once the token expired.
+                tokenExpiry = System.currentTimeMillis() + (10 * 60 * 1000);
                 return cachedToken;
             } else {
                 log.warn("FacetClient login returned HTTP {}: {}", status, respBody);

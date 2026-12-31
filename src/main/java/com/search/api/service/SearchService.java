@@ -74,6 +74,10 @@ public class SearchService {
     // matches Elastic's own RRF default. Bounded to the top rrfWindowSize candidates
     // per channel — pages beyond that window return short/empty, the same accepted
     // "cheap, page-bounded, not globally correct" tradeoff already used by diversity.
+    // NR-247: how many relevant candidates a price/rating/recommended sort re-orders.
+    @Value("${search.sort.window-size:200}")
+    private int sortWindowSize;
+
     @Value("${search.hybrid.rrf.window-size:100}")
     private int rrfWindowSize;
 
@@ -104,6 +108,9 @@ public class SearchService {
 
     public com.search.api.model.SearchResponse search(com.search.api.model.SearchRequest req) throws Exception {
         long start = System.currentTimeMillis();
+        // NR-209: snapshot before enrichment mutates req (query text, auto filters),
+        // so a zero-result auto-filtered search can be re-run exactly as asked.
+        final com.search.api.model.SearchRequest originalReq = req.copy();
 
         boolean isMatchAll = req.getQuery() == null || req.getQuery().isBlank()
                 || req.getQuery().trim().equals("*");
@@ -121,15 +128,18 @@ public class SearchService {
         String facetSignature = String.valueOf(facetConfigs);
         String rulesVersion = cacheService.getRulesVersion(nexaRankTenantId, nexaRankProjectId);
         String cacheKey = cacheService.searchKey(req.getQuery(), req.getMode(),
-                req.getCategory(), req.getBrand(), req.getMinPrice(), req.getMaxPrice(), req.getPage(),
-                facetSignature, rulesVersion);
+                req.getCategory(), req.getBrand(), req.getMinPrice(), req.getMaxPrice(),
+                req.getMinRating(), req.isAutoFilters(), req.getPage(),
+                facetSignature, rulesVersion, req.getSort().param());
         CacheService.CachedSearch cached = cacheService.getSearchResults(cacheKey);
         if (cached != null) {
             long took = System.currentTimeMillis() - start;
             log.info("Cache HIT [{}] query='{}' took={}ms", req.getMode(), req.getQuery(), took);
             com.search.api.model.SearchResponse cachedResponse = new com.search.api.model.SearchResponse(
                     cached.totalHits(), req.getPage(), req.getSize(), req.getMode() + ":cached", took, cached.hits());
+            cachedResponse.setSort(req.getSort().param());
             cachedResponse.setFacets(cached.facets());
+            cachedResponse.setAppliedFilters(cached.appliedFilters());
             return cachedResponse;
         }
 
@@ -139,7 +149,12 @@ public class SearchService {
             enriched = nexaRankClient.enrich(req.getQuery(), req.getSessionId(), req.getSelectedFacets());
             if (enriched.hasRules()) {
                 log.info("NexaRank: {} rules applied for query='{}'", enriched.getAppliedRulesCount(), req.getQuery());
-                // Apply synonym expansion to query before search
+            }
+            // Use NexaRank's search text: SYNONYM expansion, and (when auto filters
+            // are on) its cleaned / LLM-rewritten query. This used to be applied
+            // only when a rule matched, so the spell-correction, stopword and
+            // LLM_QUERY_REWRITE stages never reached the engine for most searches.
+            if (enriched.hasRules() || req.isAutoFilters()) {
                 String expandedQuery = nexaRankEnricher.getExpandedQuery(req.getQuery(), enriched);
                 if (!expandedQuery.equals(req.getQuery())) {
                     req.setQuery(expandedQuery);
@@ -160,6 +175,12 @@ public class SearchService {
                 return redirectResponse;
             }
         }
+
+        // NR-209: NexaRank's FILTER_EXTRACTION turned phrases like "under $100" into
+        // structured filters — apply them unless the shopper switched them off.
+        Map<String, Object> appliedFilters = (!isMatchAll && req.isAutoFilters() && enriched.hasExtractedFilters())
+                ? applyExtractedFilters(req, enriched)
+                : null;
         final NexaRankEnrichedQuery finalEnriched = enriched;
         final List<Map<String, Object>> finalFacetConfigs = facetConfigs;
 
@@ -171,6 +192,19 @@ public class SearchService {
                     default        -> hybridSearch(req, finalEnriched, finalFacetConfigs);
                 };
         List<SearchHit> hits = result.hits();
+
+        // NR-209: auto-applied filters that leave nothing to show are worse than no
+        // filters — re-run once without them (and don't cache the empty result, or
+        // later cache hits would skip this relaxation).
+        if (appliedFilters != null && result.totalHits() == 0) {
+            log.info("Auto filters {} returned 0 results for query='{}', relaxing",
+                    appliedFilters, originalReq.getQuery());
+            com.search.api.model.SearchRequest relaxed = originalReq.copy();
+            relaxed.setAutoFilters(false);
+            com.search.api.model.SearchResponse relaxedResponse = search(relaxed);
+            relaxedResponse.setAutoFiltersRelaxed(true);
+            return relaxedResponse;
+        }
 
         long took = System.currentTimeMillis() - start;
         log.info("Search [{}] query='{}' results={} took={}ms nexarank_rules={}",
@@ -196,17 +230,68 @@ public class SearchService {
         // the full enrich() round trip down to a single Redis round trip.
         String writeRulesVersion = cacheService.getRulesVersion(nexaRankTenantId, nexaRankProjectId);
         String writeCacheKey = writeRulesVersion.equals(rulesVersion) ? cacheKey
-                : cacheService.searchKey(req.getQuery(), req.getMode(),
-                    req.getCategory(), req.getBrand(), req.getMinPrice(), req.getMaxPrice(), req.getPage(),
-                    facetSignature, writeRulesVersion);
-        cacheService.putSearchResults(writeCacheKey, hits, result.facets(), result.totalHits());
+                : cacheService.searchKey(originalReq.getQuery(), originalReq.getMode(),
+                    originalReq.getCategory(), originalReq.getBrand(), originalReq.getMinPrice(),
+                    originalReq.getMaxPrice(), originalReq.getMinRating(), originalReq.isAutoFilters(),
+                    originalReq.getPage(), facetSignature, writeRulesVersion, originalReq.getSort().param());
+        cacheService.putSearchResults(writeCacheKey, hits, result.facets(), result.totalHits(), appliedFilters);
 
-        List<SearchHit> responseHits = applyPersonalization(hits, finalEnriched);
+        // NR-247: personalization is a relevance nudge — it would undo a price/rating order.
+        List<SearchHit> responseHits = req.getSort().isRelevance()
+                ? applyPersonalization(hits, finalEnriched)
+                : hits;
 
         com.search.api.model.SearchResponse searchResponse = new com.search.api.model.SearchResponse(
                 result.totalHits(), req.getPage(), req.getSize(), req.getMode(), took, responseHits);
+        searchResponse.setSort(req.getSort().param());
         searchResponse.setFacets(result.facets());
+        searchResponse.setAppliedFilters(appliedFilters);
         return searchResponse;
+    }
+
+    /**
+     * NR-209: copies NexaRank-extracted filters onto the request, never overriding
+     * a filter the shopper set explicitly. Field names come from NexaRank's
+     * facet_config for this project; only the fields this index actually has
+     * are applied. Returns what was applied (UI chip data), or null if nothing.
+     */
+    private Map<String, Object> applyExtractedFilters(com.search.api.model.SearchRequest req,
+                                                      NexaRankEnrichedQuery enriched) {
+        NexaRankEnrichedQuery.ExtractedFilters f = enriched.getExtractedFilters();
+        Map<String, Object> applied = new java.util.LinkedHashMap<>();
+
+        if (f.ranges() != null) {
+            NexaRankEnrichedQuery.Range price = f.ranges().get("price");
+            if (price != null && req.getMinPrice() == null && req.getMaxPrice() == null) {
+                req.setMinPrice(price.min());
+                req.setMaxPrice(price.max());
+                if (price.min() != null) applied.put("minPrice", price.min());
+                if (price.max() != null) applied.put("maxPrice", price.max());
+            }
+            NexaRankEnrichedQuery.Range rating = f.ranges().get("rating");
+            if (rating != null && rating.min() != null && req.getMinRating() == null) {
+                req.setMinRating(rating.min());
+                applied.put("minRating", rating.min());
+            }
+        }
+        if (f.terms() != null) {
+            String brand = f.terms().get("brand.keyword");
+            if (brand != null && (req.getBrand() == null || req.getBrand().isBlank())) {
+                req.setBrand(brand);
+                applied.put("brand", brand);
+            }
+        }
+        if (applied.isEmpty()) return null;
+
+        // The filter phrases ("under $100") are noise for BM25/vector matching. Normally
+        // the query was already replaced by NexaRank's expandedQuery above (built from the
+        // same phrase-stripped text) — only fall back to searchText if it wasn't.
+        if (f.searchText() != null && req.getQuery().equals(enriched.getOriginalQuery())) {
+            req.setQuery(f.searchText());
+        }
+        applied.put("searchText", req.getQuery());
+        log.info("Applied NexaRank-extracted filters {} for query='{}'", applied, enriched.getOriginalQuery());
+        return applied;
     }
 
     // ── Match-all: for category browsing with no query ────────────────────────
@@ -220,9 +305,12 @@ public class SearchService {
                 : new MatchAllQuery.Builder().build()._toQuery();
 
         Map<String, Aggregation> aggs = facetAggregationBuilder.buildAggregations(facetConfigs);
+        // NR-247: no relevance here (category browsing), so the engine sorts the whole
+        // filtered set and paging is exact.
         SearchRequest esReq = SearchRequest.of(r -> r
                 .index(INDEX)
                 .query(finalQuery)
+                .sort(ResultSorter.esSort(req.getSort()))
                 .from(req.getPage() * req.getSize())
                 .size(req.getSize())
                 .aggregations(aggs)
@@ -301,6 +389,11 @@ public class SearchService {
                 : bm25Hits.size();
 
         List<SearchHit> fused = fuseRrf(bm25Hits, knnHits, rrfRankConstant, req.getSize());
+        if (!req.getSort().isRelevance()) {
+            // NR-247: the fused list IS the relevant set; sort it and page. No pins and
+            // no diversity: both are relevance features that would break the order.
+            return sortedPage(fused, req, facets);
+        }
         if (enriched != null && enriched.hasPins()) {
             fused = applyPinsPostFusion(fused, enriched);
         }
@@ -406,8 +499,10 @@ public class SearchService {
         float[] queryVector = embed(req.getQuery());
         Query filterQuery   = buildFilterQuery(req);
 
-        int fetchSize  = effectiveFetchSize(req.getSize(), enriched);
-        int k          = Math.min(fetchSize, vectorK);
+        boolean sorted = !req.getSort().isRelevance();
+        // NR-247: a sorted request fetches the whole relevant set (sortWindowSize) once.
+        int fetchSize  = sorted ? sortWindowSize : effectiveFetchSize(req.getSize(), enriched);
+        int k          = sorted ? sortWindowSize : Math.min(fetchSize, vectorK);
         int candidates = Math.max(k * 3, vectorCandidates);
 
         final Query finalFilter = filterQuery;
@@ -433,6 +528,7 @@ public class SearchService {
         // FunctionScore/PinnedQuery wrappers used elsewhere. Diversity still applies —
         // it's a post-hit-list trim, independent of how the candidates were retrieved.
         SearchResult result = executeSearch(esReq, facetConfigs);
+        if (sorted) return sortedPage(result.hits(), req, result.facets());
         return applyDiversity(result, enriched, req.getSize());
     }
 
@@ -448,21 +544,47 @@ public class SearchService {
                 ? BoolQuery.of(b -> b.must(bm25Query).filter(filterQuery))._toQuery()
                 : bm25Query;
 
-        // Apply NexaRank rules
-        Query finalQuery = nexaRankEnricher.applyEnrichment(baseQuery, enriched);
+        boolean sorted = !req.getSort().isRelevance();
+        // Apply NexaRank rules. NR-247: a sorted request uses BOOST/BURY only (they decide
+        // which products are relevant enough to be in the set), not PIN (a position).
+        Query finalQuery = sorted
+                ? nexaRankEnricher.applyScoring(baseQuery, enriched)
+                : nexaRankEnricher.applyEnrichment(baseQuery, enriched);
 
         Map<String, Aggregation> aggs = facetAggregationBuilder.buildAggregations(facetConfigs);
-        int fetchSize = effectiveFetchSize(req.getSize(), enriched);
+        int fetchSize = sorted ? sortWindowSize : effectiveFetchSize(req.getSize(), enriched);
+        int from = sorted ? 0 : req.getPage() * req.getSize();
         SearchRequest esReq = SearchRequest.of(r -> r
                 .index(INDEX)
                 .query(finalQuery)
-                .from(req.getPage() * req.getSize())
+                .from(from)
                 .size(fetchSize)
                 .aggregations(aggs)
         );
 
         SearchResult result = executeSearch(esReq, facetConfigs);
+        if (sorted) return sortedPage(result.hits(), req, result.facets());
         return applyDiversity(result, enriched, req.getSize());
+    }
+
+    // ── NR-247: sorted page out of the top relevant set ──────────────────────
+
+    /**
+     * Sorts the top {@code sortWindowSize} relevant candidates by the requested order and
+     * returns the requested page. total = size of that set, so paging is exact within it:
+     * page 2 of price_asc is never cheaper than page 1. Facet counts still describe every
+     * match (they come from the aggregation, not from this set).
+     */
+    private SearchResult sortedPage(List<SearchHit> relevanceOrdered, com.search.api.model.SearchRequest req,
+                                    Map<String, Object> facets) {
+        List<SearchHit> set = relevanceOrdered.size() > sortWindowSize
+                ? relevanceOrdered.subList(0, sortWindowSize) : relevanceOrdered;
+        List<SearchHit> sorted = ResultSorter.sort(set, req.getSort());
+        int from = req.getPage() * req.getSize();
+        List<SearchHit> page = from < sorted.size()
+                ? new ArrayList<>(sorted.subList(from, Math.min(from + req.getSize(), sorted.size())))
+                : new ArrayList<>();
+        return new SearchResult(page, facets, sorted.size());
     }
 
     // ── Diversity: cheap per-page over-fetch + trim ───────────────────────────
@@ -581,6 +703,10 @@ public class SearchService {
             )._toQuery());
         }
 
+        if (req.getMinRating() != null) {
+            filters.add(RangeQuery.of(r -> r.field("rating").gte(JsonData.of(req.getMinRating())))._toQuery());
+        }
+
         if (req.getMinPrice() != null || req.getMaxPrice() != null) {
             filters.add(RangeQuery.of(r -> {
                 var rb = r.field("price");
@@ -644,9 +770,39 @@ public class SearchService {
         var response = esClient.get(g -> g.index(INDEX).id(id), Map.class);
         if (!response.found()) return null;
 
+        @SuppressWarnings("unchecked")
         Map<String, Object> src = response.source();
         if (src == null) return null;
+        return toHit(id, src);
+    }
 
+    /**
+     * NR-245: several products in ONE Elasticsearch round trip (multi-get), in the
+     * order given. Unknown IDs are skipped. {@code product_vector} is excluded at the
+     * source — callers of this method (Ask AI) never need the 384 floats.
+     */
+    public List<SearchHit> getByIds(List<String> ids) throws Exception {
+        if (ids.isEmpty()) return List.of();
+        var response = esClient.mget(m -> m.index(INDEX).ids(ids).sourceExcludes("product_vector"), Map.class);
+
+        Map<String, SearchHit> found = new HashMap<>();
+        for (var item : response.docs()) {
+            if (!item.isResult()) continue;           // per-document error: treat as not found
+            var result = item.result();
+            if (!result.found() || result.source() == null) continue;
+            @SuppressWarnings("unchecked")
+            Map<String, Object> src = result.source();
+            found.put(result.id(), toHit(result.id(), src));
+        }
+        List<SearchHit> ordered = new ArrayList<>(found.size());
+        for (String id : ids) {
+            SearchHit hit = found.get(id);
+            if (hit != null) ordered.add(hit);
+        }
+        return ordered;
+    }
+
+    private SearchHit toHit(String id, Map<String, Object> src) {
         SearchHit sh = new SearchHit();
         sh.setProductId(id);
         sh.setScore(1.0f);

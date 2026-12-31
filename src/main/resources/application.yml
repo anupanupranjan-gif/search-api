@@ -1,6 +1,16 @@
 spring:
   application:
     name: search-api
+  # NR-235: GraphQL at POST /graphql (schema in resources/graphql/). Same defaults as searchx-bff:
+  # introspection and the GraphiQL page are OFF unless switched on for local development.
+  graphql:
+    http:
+      path: /graphql
+    schema:
+      introspection:
+        enabled: ${GRAPHQL_INTROSPECTION:false}
+    graphiql:
+      enabled: ${GRAPHQL_GRAPHIQL:false}
   data:
     redis:
       host: ${REDIS_HOST:redis-master.default.svc.cluster.local}

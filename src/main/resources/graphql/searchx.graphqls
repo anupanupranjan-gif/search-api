@@ -1,0 +1,47 @@
+# Copyright (c) 2026 Anup Ranjan. Licensed under Apache 2.0 (https://www.apache.org/licenses/LICENSE-2.0)
+#
+# SearchX storefront schema — shared by both tracks of NR-227:
+#   Track A: searchx-bff (Node + GraphQL Yoga) loads this file.
+#   Track B: search-api (Spring for GraphQL) uses the same schema (NR-235);
+#            NR-238 adds a check that the two never drift apart.
+#
+# This copy (search-api) is the NR-230 / NR-235 step: the first query only. Later J steps
+# (NR-236..238) catch it up with the BFF's current schema.
+#
+# Designed around what a storefront page needs, not a copy of search-api's
+# REST response: no productVector, score, semanticMatch or debug fields.
+
+type Query {
+  """
+  Search the catalogue. Ranking, merchandising rules and auto-filters are
+  applied by search-api and NexaRank.
+  """
+  search(
+    "What the shopper typed, 1–200 characters."
+    query: String!
+    "How many products to return, 1–50."
+    first: Int = 10
+  ): SearchResult!
+}
+
+"One page of search results."
+type SearchResult {
+  "Number of matching products. Elasticsearch stops counting at 10,000, so 10000 means 10,000 or more."
+  total: Int!
+  "The products on this page, best match first."
+  products: [Product!]!
+}
+
+"A product as a storefront listing shows it."
+type Product {
+  id: ID!
+  title: String!
+  "Missing for some catalogue items."
+  brand: String
+  "Price in the catalogue currency; missing for some items."
+  price: Float
+  "Average star rating from 1 to 5; missing when unrated."
+  rating: Float
+  "Catalogue category, e.g. \"AMAZON FASHION\"; missing for some items."
+  category: String
+}

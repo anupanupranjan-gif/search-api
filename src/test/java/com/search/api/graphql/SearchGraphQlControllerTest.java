@@ -126,6 +126,31 @@ class SearchGraphQlControllerTest {
     }
 
     @Test
+    void priceLabelIsComputedFromPrice() throws Exception {
+        SearchHit noPrice = hit("B02", "Snow Boots", "AMAZON FASHION");
+        noPrice.setPrice(null);
+        SearchHit expensive = hit("B03", "Tent", "Sports & Outdoors");
+        expensive.setPrice(1299.0);
+        when(searchService.search(any())).thenReturn(response(3,
+                hit("B01", "Rain Jacket", "Sports & Outdoors"), noPrice, expensive));
+
+        graphQlTester.document("{ search(query: \"boots\") { products { priceLabel } } }")
+                .execute()
+                .path("search.products[*].priceLabel")
+                .entityList(String.class)
+                .containsExactly("$89.99", "Price N/A", "$1,299.00");
+    }
+
+    @Test
+    void priceLabelRules() {
+        assertThat(PriceLabels.of(89.99)).isEqualTo("$89.99");
+        assertThat(PriceLabels.of(5.0)).isEqualTo("$5.00");
+        assertThat(PriceLabels.of(0.0)).isEqualTo("Price N/A");
+        assertThat(PriceLabels.of(null)).isEqualTo("Price N/A");
+        assertThat(PriceLabels.of(Double.NaN)).isEqualTo("Price N/A");
+    }
+
+    @Test
     void categoryCleaning() {
         assertThat(CategoryValues.clean("{\"element\": \" Toys & Games \"}")).isEqualTo("Toys & Games");
         assertThat(CategoryValues.clean("{\"element\": \"\"}")).isNull();

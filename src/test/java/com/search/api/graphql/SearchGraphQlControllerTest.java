@@ -4,7 +4,12 @@ package com.search.api.graphql;
 import com.search.api.model.SearchRequest;
 import com.search.api.model.SearchResponse;
 import com.search.api.model.SearchResponse.SearchHit;
+import com.search.api.service.AskAnswerService;
 import com.search.api.service.SearchService;
+import com.search.api.model.SearchRequest;
+import org.mockito.ArgumentCaptor;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -18,6 +23,11 @@ import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -26,7 +36,7 @@ import static org.mockito.Mockito.when;
  * NR-235: the GraphQL slice only — schema + controller + error resolver, SearchService mocked.
  * The Node equivalent is test/search.test.ts calling yoga.fetch() against a fake search-api.
  */
-@GraphQlTest(SearchGraphQlController.class)
+@GraphQlTest(controllers = SearchGraphQlController.class, properties = "graphql.ask-timeout-ms=300")
 @Import(GraphQlErrorResolver.class)
 class SearchGraphQlControllerTest {
 
@@ -35,6 +45,9 @@ class SearchGraphQlControllerTest {
 
     @MockitoBean
     SearchService searchService;
+
+    @MockitoBean
+    AskAnswerService askAnswerService;
 
     private static SearchHit hit(String id, String title, String category) {
         SearchHit h = new SearchHit();
@@ -158,5 +171,135 @@ class SearchGraphQlControllerTest {
         assertThat(CategoryValues.clean(null)).isNull();
         assertThat(CategoryValues.clean("{not json")).isEqualTo("{not json");
         assertThat(CategoryValues.clean("Automotive")).isEqualTo("Automotive");
+    }
+
+    // ---------- NR-236: filters, facets, askAi ----------
+
+    private static Map<String, Object> rawFacets() {
+        Map<String, Object> facets = new LinkedHashMap<>();
+        facets.put("brand.keyword", Map.of("fieldName", "brand.keyword", "displayLabel", "Brand", "facetType", "TERMS",
+                "buckets", List.of(Map.of("value", "Columbia", "count", 12),
+                        Map.of("value", "{\"element\": \"Sports & Outdoors\"}", "count", 3),
+                        Map.of("value", "NoCount"))));          // hidden count -> skipped
+        facets.put("price", Map.of("fieldName", "price", "displayLabel", "Price", "facetType", "RANGE",
+                "buckets", List.of(Map.of("from", 0.0, "to", 50.0, "count", 7), Map.of("from", 50.0, "to", 100.0))));
+        facets.put("in_stock", Map.of("fieldName", "in_stock", "facetType", "BOOLEAN", "buckets", List.of()));
+        return facets;
+    }
+
+    private SearchResponse withFacets(SearchHit... hits) {
+        SearchResponse r = response(hits.length, hits);
+        r.setFacets(rawFacets());
+        return r;
+    }
+
+    @Test
+    void filtersReachSearchService() throws Exception {
+        when(searchService.search(any())).thenReturn(response(0));
+        graphQlTester.document("{ search(query: \"boots\", filters: {brand: \" Columbia \", category: \"\", minPrice: 10, maxPrice: 100, minRating: 4}) { total } }")
+                .execute().errors().verify();
+        ArgumentCaptor<SearchRequest> req = ArgumentCaptor.forClass(SearchRequest.class);
+        verify(searchService).search(req.capture());
+        assertThat(req.getValue().getBrand()).isEqualTo("Columbia");
+        assertThat(req.getValue().getCategory()).isNull();
+        assertThat(req.getValue().getMinPrice()).isEqualTo(10.0);
+        assertThat(req.getValue().getMaxPrice()).isEqualTo(100.0);
+        assertThat(req.getValue().getMinRating()).isEqualTo(4.0);
+    }
+
+    @Test
+    void badFiltersAreUserErrorsAndNeverSearch() throws Exception {
+        for (String f : List.of("{minPrice: -1}", "{minPrice: 50, maxPrice: 10}", "{minRating: 6}", "{minRating: 0}")) {
+            graphQlTester.document("{ search(query: \"boots\", filters: " + f + ") { total } }").execute()
+                    .errors().satisfy(errs -> assertThat(errs.getFirst().getExtensions()).containsEntry("code", "BAD_USER_INPUT"));
+        }
+        verify(searchService, never()).search(any());
+    }
+
+    @Test
+    void explicitNullFirstMeansTen() throws Exception {
+        when(searchService.search(any())).thenReturn(response(0));
+        graphQlTester.document("{ search(query: \"boots\", first: null) { total } }").execute().errors().verify();
+        ArgumentCaptor<SearchRequest> req = ArgumentCaptor.forClass(SearchRequest.class);
+        verify(searchService).search(req.capture());
+        assertThat(req.getValue().getSize()).isEqualTo(10);
+    }
+
+    @Test
+    void facetsAreTypedWithInlineFragments() throws Exception {
+        when(searchService.search(any())).thenReturn(withFacets(hit("B01", "Rain Jacket", "X")));
+        var res = graphQlTester.document("""
+                { search(query: "boots") { facets { __typename field label
+                    ... on TermsFacet { values { value label count } }
+                    ... on RangeFacet { ranges { from to count } } } } }""").execute();
+        res.path("search.facets[*].__typename").entityList(String.class).containsExactly("TermsFacet", "RangeFacet");
+        res.path("search.facets[0].field").entity(String.class).isEqualTo("brand");
+        res.path("search.facets[0].values[*].label").entityList(String.class).containsExactly("Columbia", "Sports & Outdoors");
+        res.path("search.facets[0].values[1].value").entity(String.class).isEqualTo("{\"element\": \"Sports & Outdoors\"}");
+        res.path("search.facets[1].ranges[1].count").valueIsNull();
+        res.path("search.facets[1].ranges[0].count").entity(Integer.class).isEqualTo(7);
+    }
+
+    @Test
+    void askAiDoesNotRunUnlessSelected() throws Exception {
+        when(searchService.search(any())).thenReturn(response(1, hit("B01", "Rain Jacket", "X")));
+        graphQlTester.document("{ search(query: \"boots\") { products { id } } }").execute().errors().verify();
+        verify(askAnswerService, never()).answer(anyString(), anyList(), anyBoolean());
+    }
+
+    @Test
+    void askAiUsesThePageProductsWithoutASecondSearch() throws Exception {
+        when(searchService.search(any())).thenReturn(response(2, hit("B01", "Rain Jacket", "X"), hit("B02", "Boots", "X")));
+        when(askAnswerService.answer(eq("waterproof boots"), eq(List.of("B01", "B02")), eq(false)))
+                .thenReturn(new AskAnswerService.Result("waterproof boots", "B02 is waterproof.", true, false, "answer", List.of("B01", "B02")));
+        var res = graphQlTester.document("{ search(query: \"waterproof boots\") { askAi { text productIds cached } } }").execute();
+        res.errors().verify();
+        res.path("search.askAi.text").entity(String.class).isEqualTo("B02 is waterproof.");
+        res.path("search.askAi.productIds").entityList(String.class).containsExactly("B01", "B02");
+        verify(searchService).search(any()); // exactly one search
+    }
+
+    @Test
+    void askAiFailureIsAPartialResult() throws Exception {
+        when(searchService.search(any())).thenReturn(withFacets(hit("B01", "Rain Jacket", "X"), hit("B02", "Boots", "X")));
+        when(askAnswerService.answer(anyString(), anyList(), anyBoolean()))
+                .thenReturn(new AskAnswerService.Result("q", "Could not generate an answer", false, false, "answer", List.of()));
+        var res = graphQlTester.document("{ search(query: \"boots\") { products { id } facets { field } askAi { text } } }").execute();
+        res.errors().satisfy(errs -> {
+            assertThat(errs).hasSize(1);
+            assertThat(errs.getFirst().getExtensions()).containsEntry("code", "AI_UNAVAILABLE");
+            assertThat(errs.getFirst().getPath()).isEqualTo("search.askAi");
+        });
+        res.path("search.products[*].id").entityList(String.class).containsExactly("B01", "B02");
+        res.path("search.facets").entityList(Object.class).hasSize(2);
+        res.path("search.askAi").valueIsNull();
+    }
+
+    @Test
+    void askAiExceptionAndTimeout() throws Exception {
+        when(searchService.search(any())).thenReturn(response(2, hit("B01", "A", "X"), hit("B02", "B", "X")));
+        when(askAnswerService.answer(anyString(), anyList(), anyBoolean())).thenThrow(new RuntimeException("ollama down at 10.0.0.9"));
+        graphQlTester.document("{ search(query: \"boots\") { askAi { text } } }").execute()
+                .errors().satisfy(errs -> {
+                    assertThat(errs.getFirst().getExtensions()).containsEntry("code", "AI_UNAVAILABLE");
+                    assertThat(errs.getFirst().getMessage()).doesNotContain("10.0.0.9");
+                });
+
+        doAnswer(inv -> {
+            Thread.sleep(2000); // longer than graphql.ask-timeout-ms=300
+            return new AskAnswerService.Result("q", "late", true, false, "answer", List.of());
+        }).when(askAnswerService).answer(anyString(), anyList(), anyBoolean());
+        graphQlTester.document("{ search(query: \"boots\") { products { id } askAi { text } } }").execute()
+                .errors().satisfy(errs -> assertThat(errs.getFirst().getExtensions()).containsEntry("code", "AI_TIMEOUT"));
+    }
+
+    @Test
+    void askAiInputRules() throws Exception {
+        when(searchService.search(any())).thenReturn(response(1, hit("B01", "A", "X")));
+        graphQlTester.document("{ search(query: \"boots\") { askAi(question: \"hi\") { text } } }").execute()
+                .errors().satisfy(errs -> assertThat(errs.getFirst().getExtensions()).containsEntry("code", "BAD_USER_INPUT"));
+        graphQlTester.document("{ search(query: \"boots\") { askAi(compare: true) { text } } }").execute()
+                .errors().satisfy(errs -> assertThat(errs.getFirst().getMessage()).contains("at least 2"));
+        verify(askAnswerService, never()).answer(anyString(), anyList(), anyBoolean());
     }
 }

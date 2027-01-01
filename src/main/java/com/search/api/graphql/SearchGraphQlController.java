@@ -83,4 +83,13 @@ public class SearchGraphQlController {
     public String category(SearchHit hit) {
         return CategoryValues.clean(hit.getCategory());
     }
+
+    /**
+     * Product.priceLabel — a field with no property behind it: computed from {@code price}.
+     * Missing and 0 both mean "no price" in this catalogue (same rule as the storefront card).
+     */
+    @SchemaMapping(typeName = "Product", field = "priceLabel")
+    public String priceLabel(SearchHit hit) {
+        return PriceLabels.of(hit.getPrice());
+    }
 }

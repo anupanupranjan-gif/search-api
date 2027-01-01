@@ -44,4 +44,6 @@ type Product {
   rating: Float
   "Catalogue category, e.g. \"AMAZON FASHION\"; missing for some items."
   category: String
+  "Price ready to show, e.g. \"$1,299.00\"; \"Price N/A\" when the price is missing or 0 (the storefront card's rule)."
+  priceLabel: String!
 }

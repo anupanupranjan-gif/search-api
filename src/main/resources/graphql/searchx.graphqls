@@ -5,8 +5,8 @@
 #   Track B: search-api (Spring for GraphQL) uses the same schema (NR-235);
 #            NR-238 adds a check that the two never drift apart.
 #
-# This copy (search-api) is the NR-230 / NR-235 step: the first query only. Later J steps
-# (NR-236..238) catch it up with the BFF's current schema.
+# This copy (search-api) is at the NR-231 / NR-236 step: search + filters + facets + askAi.
+# NR-237/238 catch it up with the BFF's current schema.
 #
 # Designed around what a storefront page needs, not a copy of search-api's
 # REST response: no productVector, score, semanticMatch or debug fields.
@@ -21,7 +21,24 @@ type Query {
     query: String!
     "How many products to return, 1–50."
     first: Int = 10
+    "Hard filters chosen by the shopper (e.g. from the facet sidebar)."
+    filters: SearchFilters
   ): SearchResult!
+}
+
+"""
+Hard filters. Use a facet value's `value` (not its `label`) for brand/category.
+All are optional; omitted means no filter.
+"""
+input SearchFilters {
+  brand: String
+  category: String
+  "Inclusive, in the catalogue currency; must be ≥ 0."
+  minPrice: Float
+  "Inclusive; must be ≥ minPrice."
+  maxPrice: Float
+  "1–5 stars."
+  minRating: Float
 }
 
 "One page of search results."
@@ -30,6 +47,67 @@ type SearchResult {
   total: Int!
   "The products on this page, best match first."
   products: [Product!]!
+  "Facets for a filter sidebar, in display order."
+  facets: [Facet!]!
+  """
+  An AI answer about the products on THIS page (no second search). Only runs
+  when requested, after the search. Null with an entry in `errors` if the AI
+  is unavailable — products and facets still come back.
+  """
+  askAi(
+    "Defaults to the search query (the storefront's Ask AI mode asks the search text)."
+    question: String
+    "Compare the top products instead of answering a question (2–5 products)."
+    compare: Boolean = false
+  ): AiAnswer
+}
+
+"A facet in the sidebar. Use an inline fragment (`... on TermsFacet`) for the specific fields."
+interface Facet {
+  "Filter name this facet maps to: brand, category, price or rating."
+  field: String!
+  "Heading to show, e.g. \"Brand\"."
+  label: String!
+}
+
+"A facet with discrete values and counts (brand, category)."
+type TermsFacet implements Facet {
+  field: String!
+  label: String!
+  values: [FacetValue!]!
+}
+
+type FacetValue {
+  "Exact value to pass back in SearchFilters."
+  value: String!
+  "Cleaned text for display."
+  label: String!
+  "Matching products with this value."
+  count: Int!
+}
+
+"A facet with numeric ranges (price, rating)."
+type RangeFacet implements Facet {
+  field: String!
+  label: String!
+  ranges: [FacetRange!]!
+}
+
+type FacetRange {
+  "Inclusive lower bound; null means open-ended."
+  from: Float
+  "Exclusive upper bound; null means open-ended."
+  to: Float
+  "Matching products; null when the catalogue configuration hides counts."
+  count: Int
+}
+
+type AiAnswer {
+  text: String!
+  "The products the answer is about, in order."
+  productIds: [ID!]!
+  "True when served from the answer cache."
+  cached: Boolean!
 }
 
 "A product as a storefront listing shows it."

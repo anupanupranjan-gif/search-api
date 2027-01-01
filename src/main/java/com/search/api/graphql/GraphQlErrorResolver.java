@@ -27,6 +27,15 @@ public class GraphQlErrorResolver extends DataFetcherExceptionResolverAdapter {
 
     @Override
     protected GraphQLError resolveToSingleError(Throwable ex, DataFetchingEnvironment env) {
+        if (ex instanceof java.util.concurrent.CompletionException && ex.getCause() != null) {
+            ex = ex.getCause(); // failures from CompletableFuture-returning fields (askAi) arrive wrapped
+        }
+        if (ex instanceof GraphQlAiException ai) {
+            Throwable cause = ai.getCause();
+            log.error("graphql ai_error code={} error={}", ai.getCode(),
+                    cause == null ? "no answer" : cause.getClass().getSimpleName() + ": " + cause.getMessage());
+            return error(env, ai.getMessage(), ErrorType.INTERNAL_ERROR, ai.getCode());
+        }
         if (ex instanceof GraphQlUserInputException) {
             return error(env, ex.getMessage(), ErrorType.BAD_REQUEST, "BAD_USER_INPUT");
         }

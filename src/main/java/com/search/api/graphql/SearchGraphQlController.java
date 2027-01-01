@@ -46,7 +46,7 @@ public class SearchGraphQlController {
 
     static final int MAX_QUERY_LENGTH = 200;
     static final int MAX_FIRST = 50;
-    static final int DEFAULT_FIRST = 10;
+    static final int DEFAULT_FIRST = 20; // same as the schema default and the storefront page size (NR-238 drift check)
     static final int MAX_FILTER_TEXT = 200;
 
     private final SearchService searchService;
@@ -64,8 +64,8 @@ public class SearchGraphQlController {
 
     /**
      * Query.search(query, first, filters). Node: {@code search: async (_parent, args) => ...}.
-     * {@code first} is {@code Integer}: the schema says {@code Int = 10}, which is nullable, so a client
-     * may send {@code first: null} explicitly (NR-235 finding: a Java {@code int} rejected that).
+     * {@code first} is {@code Integer}: the schema says {@code Int = 20}, which is nullable, so a client
+     * may send {@code first: null} explicitly (NR-235 finding: a Java {@code int} rejected that); null means the default, 20.
      */
     @QueryMapping
     public SearchPage search(@Argument String query, @Argument Integer first,

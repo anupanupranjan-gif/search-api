@@ -98,12 +98,12 @@ class SearchGraphQlControllerTest {
     }
 
     @Test
-    void firstDefaultsToTenFromTheSchema() throws Exception {
+    void firstDefaultsToTwentyFromTheSchema() throws Exception {
         when(searchService.search(any())).thenReturn(response(0));
         graphQlTester.document("{ search(query: \"boots\") { total } }").execute().errors().verify();
         ArgumentCaptor<SearchRequest> req = ArgumentCaptor.forClass(SearchRequest.class);
         verify(searchService).search(req.capture());
-        assertThat(req.getValue().getSize()).isEqualTo(10);
+        assertThat(req.getValue().getSize()).isEqualTo(20);
     }
 
     @Test
@@ -217,12 +217,12 @@ class SearchGraphQlControllerTest {
     }
 
     @Test
-    void explicitNullFirstMeansTen() throws Exception {
+    void explicitNullFirstMeansTwenty() throws Exception {
         when(searchService.search(any())).thenReturn(response(0));
         graphQlTester.document("{ search(query: \"boots\", first: null) { total } }").execute().errors().verify();
         ArgumentCaptor<SearchRequest> req = ArgumentCaptor.forClass(SearchRequest.class);
         verify(searchService).search(req.capture());
-        assertThat(req.getValue().getSize()).isEqualTo(10);
+        assertThat(req.getValue().getSize()).isEqualTo(20);
     }
 
     @Test

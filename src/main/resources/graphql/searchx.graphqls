@@ -20,7 +20,7 @@ type Query {
     "What the shopper typed, 1–200 characters."
     query: String!
     "How many products to return, 1–50."
-    first: Int = 10
+    first: Int = 20
     "Hard filters chosen by the shopper (e.g. from the facet sidebar)."
     filters: SearchFilters
   ): SearchResult!

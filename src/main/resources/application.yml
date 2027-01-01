@@ -1,11 +1,13 @@
 spring:
   application:
     name: search-api
-  # NR-235: GraphQL at POST /graphql (schema in resources/graphql/). Same defaults as searchx-bff:
+  # NR-235: GraphQL (schema in resources/graphql/). Same defaults as searchx-bff:
   # introspection and the GraphiQL page are OFF unless switched on for local development.
+  # NR-238: served under /api/v1 so Kong's existing search-api route (/api/v1, key-auth + 60/min
+  # rate limit) covers it — same key and same limit bucket as REST. Public URL: /api/v1/graphql.
   graphql:
     http:
-      path: /graphql
+      path: ${GRAPHQL_PATH:/api/v1/graphql}
     schema:
       introspection:
         enabled: ${GRAPHQL_INTROSPECTION:false}

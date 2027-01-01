@@ -37,7 +37,7 @@ import static org.mockito.Mockito.when;
  * The Node equivalent is test/search.test.ts calling yoga.fetch() against a fake search-api.
  */
 @GraphQlTest(controllers = SearchGraphQlController.class, properties = "graphql.ask-timeout-ms=300")
-@Import(GraphQlErrorResolver.class)
+@Import({GraphQlErrorResolver.class, ProductBatchLoader.class})
 class SearchGraphQlControllerTest {
 
     @Autowired
@@ -325,8 +325,10 @@ class SearchGraphQlControllerTest {
         res.path("c").valueIsNull();
         res.path("list[0].id").entity(String.class).isEqualTo("B04");
         res.path("list[2]").valueIsNull();
-        System.out.println("NR-237 cart page: getByIds calls = " + org.mockito.Mockito.mockingDetails(searchService)
-                .getInvocations().stream().filter(i -> i.getMethod().getName().equals("getByIds")).count());
+        // Step 1 (naive) made 7 calls here; the DataLoader makes one, with the distinct IDs.
+        ArgumentCaptor<List<String>> ids = ArgumentCaptor.captor();
+        verify(searchService, org.mockito.Mockito.times(1)).getByIds(ids.capture());
+        assertThat(ids.getValue()).containsExactlyInAnyOrder("B01", "B02", "B0MISSING", "B03", "B04");
     }
 
     @Test

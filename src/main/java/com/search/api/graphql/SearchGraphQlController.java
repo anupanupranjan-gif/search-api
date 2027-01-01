@@ -10,6 +10,7 @@ import com.search.api.model.SearchResponse.SearchHit;
 import com.search.api.model.SortOrder;
 import com.search.api.service.AskAnswerService;
 import com.search.api.service.SearchService;
+import org.dataloader.DataLoader;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.graphql.data.method.annotation.Argument;
 import org.springframework.graphql.data.method.annotation.QueryMapping;
@@ -154,33 +155,24 @@ public class SearchGraphQlController {
     }
 
     /**
-     * Query.product(id). NR-237 step 1 (naive): one Elasticsearch lookup per call. A cart page asking
-     * for 8 products with 8 aliases = 8 lookups — the N+1 problem. Step 2 batches them.
+     * Query.product(id). NR-237 step 2: no lookup here — just "I'll need product X". The DataLoader
+     * (see {@link ProductBatchLoader}) collects every id asked for in this request and fetches them in
+     * ONE Elasticsearch multi-get. Cart page with 4 aliases + a 3-ID list: 7 lookups → 1.
      */
     @QueryMapping
-    public SearchHit product(@Argument String id) {
+    public CompletableFuture<SearchHit> product(@Argument String id, DataLoader<String, SearchHit> products) {
         validId(id);
-        return lookup(List.of(id)).stream().findFirst().orElse(null);
+        return products.load(id);
     }
 
-    /** Query.products(ids) — naive: one lookup per ID, in order, null where missing. */
+    /** Query.products(ids) — the same loader, so any mix of product/products in one request is one call. */
     @QueryMapping
-    public List<SearchHit> products(@Argument List<String> ids) {
+    public CompletableFuture<List<SearchHit>> products(@Argument List<String> ids, DataLoader<String, SearchHit> products) {
         if (ids.isEmpty() || ids.size() > AskAnswerService.MAX_BATCH_IDS) {
             throw new GraphQlUserInputException("ids must have 1–" + AskAnswerService.MAX_BATCH_IDS + " entries");
         }
         ids.forEach(SearchGraphQlController::validId);
-        List<SearchHit> out = new java.util.ArrayList<>();
-        for (String id : ids) out.add(lookup(List.of(id)).stream().findFirst().orElse(null));
-        return out;
-    }
-
-    private List<SearchHit> lookup(List<String> ids) {
-        try {
-            return searchService.getByIds(ids);
-        } catch (Exception e) {
-            throw new GraphQlUpstreamException("product lookup", e);
-        }
+        return products.loadMany(ids); // same order as ids; null where missing
     }
 
     static void validId(String id) {

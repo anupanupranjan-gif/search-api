@@ -37,7 +37,7 @@ import static org.mockito.Mockito.when;
  * The Node equivalent is test/search.test.ts calling yoga.fetch() against a fake search-api.
  */
 @GraphQlTest(controllers = SearchGraphQlController.class, properties = "graphql.ask-timeout-ms=300")
-@Import(GraphQlErrorResolver.class)
+@Import({GraphQlErrorResolver.class, ProductBatchLoader.class, GraphQlLimits.class})
 class SearchGraphQlControllerTest {
 
     @Autowired
@@ -301,5 +301,99 @@ class SearchGraphQlControllerTest {
         graphQlTester.document("{ search(query: \"boots\") { askAi(compare: true) { text } } }").execute()
                 .errors().satisfy(errs -> assertThat(errs.getFirst().getMessage()).contains("at least 2"));
         verify(askAnswerService, never()).answer(anyString(), anyList(), anyBoolean());
+    }
+
+    // ---------- NR-237: product lookups (N+1) ----------
+
+    private void stubLookups() throws Exception {
+        when(searchService.getByIds(anyList())).thenAnswer(inv -> {
+            List<String> ids = inv.getArgument(0);
+            return ids.stream().filter(id -> !id.equals("B0MISSING")).map(id -> hit(id, "P " + id, "X")).toList();
+        });
+    }
+
+    static final String CART = """
+            { a: product(id: "B01") { id title } b: product(id: "B02") { id } c: product(id: "B0MISSING") { id }
+              d: product(id: "B03") { id } list: products(ids: ["B04", "B01", "B0MISSING"]) { id } }""";
+
+    @Test
+    void cartPageLookups() throws Exception {
+        stubLookups();
+        var res = graphQlTester.document(CART).execute();
+        res.errors().verify();
+        res.path("a.title").entity(String.class).isEqualTo("P B01");
+        res.path("c").valueIsNull();
+        res.path("list[0].id").entity(String.class).isEqualTo("B04");
+        res.path("list[2]").valueIsNull();
+        // Step 1 (naive) made 7 calls here; the DataLoader makes one, with the distinct IDs.
+        ArgumentCaptor<List<String>> ids = ArgumentCaptor.captor();
+        verify(searchService, org.mockito.Mockito.times(1)).getByIds(ids.capture());
+        assertThat(ids.getValue()).containsExactlyInAnyOrder("B01", "B02", "B0MISSING", "B03", "B04");
+    }
+
+    @Test
+    void badIdsAreUserErrors() throws Exception {
+        graphQlTester.document("{ product(id: \"../etc\") { id } }").execute()
+                .errors().satisfy(errs -> assertThat(errs.getFirst().getExtensions()).containsEntry("code", "BAD_USER_INPUT"));
+        graphQlTester.document("{ products(ids: []) { id } }").execute()
+                .errors().satisfy(errs -> assertThat(errs.getFirst().getExtensions()).containsEntry("code", "BAD_USER_INPUT"));
+        verify(searchService, never()).getByIds(anyList());
+    }
+
+    // ---------- NR-237: query limits ----------
+
+    private void assertTooComplex(String doc, Map<String, Object> vars, String messagePart) {
+        var req = graphQlTester.document(doc);
+        if (vars != null) vars.forEach(req::variable);
+        req.execute().errors().satisfy(errs -> {
+            assertThat(errs).hasSize(1);
+            assertThat(errs.getFirst().getExtensions()).containsEntry("code", "QUERY_TOO_COMPLEX");
+            assertThat(errs.getFirst().getMessage()).contains(messagePart);
+        });
+    }
+
+    @Test
+    void tooManyAliasesIsRefusedBeforeAnySearch() throws Exception {
+        StringBuilder doc = new StringBuilder("{");
+        for (int i = 0; i < 16; i++) doc.append(" p").append(i).append(": product(id: \"B0").append(i).append("\") { id }");
+        assertTooComplex(doc.append(" }").toString(), null, "16 aliases");
+        verify(searchService, never()).getByIds(anyList());
+    }
+
+    @Test
+    void costCountsSearchesAskAiAndIds() throws Exception {
+        // 3 searches with askAi = 3 × (10 + 50) = 180 > 100
+        assertTooComplex("{ a: search(query: \"boots\") { askAi { text } } b: search(query: \"hats\") { askAi { text } } c: search(query: \"tents\") { total } }",
+                null, "cost");
+        verify(searchService, never()).search(any());
+        // products(ids: $ids) priced with the real variable value: 50 ids + 6 searches (60) = 110
+        List<String> ids = java.util.stream.IntStream.range(0, 50).mapToObj(i -> "B0" + (1000 + i)).toList();
+        assertTooComplex("query Cart($ids: [ID!]!) { products(ids: $ids) { id } s1: search(query: \"a1\") { total } s2: search(query: \"a2\") { total } s3: search(query: \"a3\") { total } s4: search(query: \"a4\") { total } s5: search(query: \"a5\") { total } s6: search(query: \"a6\") { total } }",
+                Map.of("ids", ids), "110");
+        verify(searchService, never()).getByIds(anyList());
+    }
+
+    @Test
+    void normalPagesAreUnderTheLimits() throws Exception {
+        stubLookups();
+        when(searchService.search(any())).thenReturn(withFacets(hit("B01", "A", "X"), hit("B02", "B", "X")));
+        when(askAnswerService.answer(anyString(), anyList(), anyBoolean()))
+                .thenReturn(new AskAnswerService.Result("q", "ok", true, false, "answer", List.of("B01")));
+        graphQlTester.document("{ search(query: \"boots\") { total products { id priceLabel } facets { field } askAi { text } } }")
+                .execute().errors().verify();                   // 10 + 50 = 60
+        graphQlTester.document(CART).execute().errors().verify(); // 4 + 3 = 7, 5 aliases
+    }
+
+    @Test
+    void costCalculatorAndAliasCounter() {
+        var doc = new graphql.parser.Parser().parseDocument(
+                "query { a: product(id: \"1\") { ...F } } fragment F on Product { t: title }");
+        assertThat(GraphQlLimits.countAliases(doc)).isEqualTo(2);
+    }
+
+    @Test
+    void introspectionIsOffByDefault() {
+        graphQlTester.document("{ __schema { types { name } } }").execute()
+                .errors().satisfy(errs -> assertThat(errs).isNotEmpty());
     }
 }

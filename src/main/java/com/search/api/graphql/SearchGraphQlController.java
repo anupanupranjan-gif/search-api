@@ -10,6 +10,7 @@ import com.search.api.model.SearchResponse.SearchHit;
 import com.search.api.model.SortOrder;
 import com.search.api.service.AskAnswerService;
 import com.search.api.service.SearchService;
+import org.dataloader.DataLoader;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.graphql.data.method.annotation.Argument;
 import org.springframework.graphql.data.method.annotation.QueryMapping;
@@ -151,6 +152,31 @@ public class SearchGraphQlController {
             throw new GraphQlAiException("AI_UNAVAILABLE", "the AI answer is unavailable right now", null);
         }
         return new AiAnswer(r.answer(), r.productIds(), r.cached());
+    }
+
+    /**
+     * Query.product(id). NR-237 step 2: no lookup here — just "I'll need product X". The DataLoader
+     * (see {@link ProductBatchLoader}) collects every id asked for in this request and fetches them in
+     * ONE Elasticsearch multi-get. Cart page with 4 aliases + a 3-ID list: 7 lookups → 1.
+     */
+    @QueryMapping
+    public CompletableFuture<SearchHit> product(@Argument String id, DataLoader<String, SearchHit> products) {
+        validId(id);
+        return products.load(id);
+    }
+
+    /** Query.products(ids) — the same loader, so any mix of product/products in one request is one call. */
+    @QueryMapping
+    public CompletableFuture<List<SearchHit>> products(@Argument List<String> ids, DataLoader<String, SearchHit> products) {
+        if (ids.isEmpty() || ids.size() > AskAnswerService.MAX_BATCH_IDS) {
+            throw new GraphQlUserInputException("ids must have 1–" + AskAnswerService.MAX_BATCH_IDS + " entries");
+        }
+        ids.forEach(SearchGraphQlController::validId);
+        return products.loadMany(ids); // same order as ids; null where missing
+    }
+
+    static void validId(String id) {
+        if (!AskAnswerService.isValidId(id)) throw new GraphQlUserInputException("invalid product id");
     }
 
     /** Product.id — the schema says {@code id}, the data says {@code productId}. */

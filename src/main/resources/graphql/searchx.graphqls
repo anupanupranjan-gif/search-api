@@ -5,8 +5,8 @@
 #   Track B: search-api (Spring for GraphQL) uses the same schema (NR-235);
 #            NR-238 adds a check that the two never drift apart.
 #
-# This copy (search-api) is at the NR-231 / NR-236 step: search + filters + facets + askAi.
-# NR-237/238 catch it up with the BFF's current schema.
+# This copy (search-api) is at the NR-232 / NR-237 step: + product(id) / products(ids).
+# NR-238 catches it up with the BFF's current schema and checks for drift.
 #
 # Designed around what a storefront page needs, not a copy of search-api's
 # REST response: no productVector, score, semanticMatch or debug fields.
@@ -24,6 +24,15 @@ type Query {
     "Hard filters chosen by the shopper (e.g. from the facet sidebar)."
     filters: SearchFilters
   ): SearchResult!
+
+  "One product by ID (product page, cart line). Null if it doesn't exist."
+  product(id: ID!): Product
+
+  """
+  Several products by ID, in the order given (cart, wishlist, recently viewed).
+  Each position is null if that product doesn't exist. At most 50 IDs.
+  """
+  products(ids: [ID!]!): [Product]!
 }
 
 """

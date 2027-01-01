@@ -153,6 +153,40 @@ public class SearchGraphQlController {
         return new AiAnswer(r.answer(), r.productIds(), r.cached());
     }
 
+    /**
+     * Query.product(id). NR-237 step 1 (naive): one Elasticsearch lookup per call. A cart page asking
+     * for 8 products with 8 aliases = 8 lookups — the N+1 problem. Step 2 batches them.
+     */
+    @QueryMapping
+    public SearchHit product(@Argument String id) {
+        validId(id);
+        return lookup(List.of(id)).stream().findFirst().orElse(null);
+    }
+
+    /** Query.products(ids) — naive: one lookup per ID, in order, null where missing. */
+    @QueryMapping
+    public List<SearchHit> products(@Argument List<String> ids) {
+        if (ids.isEmpty() || ids.size() > AskAnswerService.MAX_BATCH_IDS) {
+            throw new GraphQlUserInputException("ids must have 1–" + AskAnswerService.MAX_BATCH_IDS + " entries");
+        }
+        ids.forEach(SearchGraphQlController::validId);
+        List<SearchHit> out = new java.util.ArrayList<>();
+        for (String id : ids) out.add(lookup(List.of(id)).stream().findFirst().orElse(null));
+        return out;
+    }
+
+    private List<SearchHit> lookup(List<String> ids) {
+        try {
+            return searchService.getByIds(ids);
+        } catch (Exception e) {
+            throw new GraphQlUpstreamException("product lookup", e);
+        }
+    }
+
+    static void validId(String id) {
+        if (!AskAnswerService.isValidId(id)) throw new GraphQlUserInputException("invalid product id");
+    }
+
     /** Product.id — the schema says {@code id}, the data says {@code productId}. */
     @SchemaMapping(typeName = "Product", field = "id")
     public String id(SearchHit hit) {

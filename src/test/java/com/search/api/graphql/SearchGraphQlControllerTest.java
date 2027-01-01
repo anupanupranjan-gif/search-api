@@ -302,4 +302,39 @@ class SearchGraphQlControllerTest {
                 .errors().satisfy(errs -> assertThat(errs.getFirst().getMessage()).contains("at least 2"));
         verify(askAnswerService, never()).answer(anyString(), anyList(), anyBoolean());
     }
+
+    // ---------- NR-237: product lookups (N+1) ----------
+
+    private void stubLookups() throws Exception {
+        when(searchService.getByIds(anyList())).thenAnswer(inv -> {
+            List<String> ids = inv.getArgument(0);
+            return ids.stream().filter(id -> !id.equals("B0MISSING")).map(id -> hit(id, "P " + id, "X")).toList();
+        });
+    }
+
+    static final String CART = """
+            { a: product(id: "B01") { id title } b: product(id: "B02") { id } c: product(id: "B0MISSING") { id }
+              d: product(id: "B03") { id } list: products(ids: ["B04", "B01", "B0MISSING"]) { id } }""";
+
+    @Test
+    void cartPageLookups() throws Exception {
+        stubLookups();
+        var res = graphQlTester.document(CART).execute();
+        res.errors().verify();
+        res.path("a.title").entity(String.class).isEqualTo("P B01");
+        res.path("c").valueIsNull();
+        res.path("list[0].id").entity(String.class).isEqualTo("B04");
+        res.path("list[2]").valueIsNull();
+        System.out.println("NR-237 cart page: getByIds calls = " + org.mockito.Mockito.mockingDetails(searchService)
+                .getInvocations().stream().filter(i -> i.getMethod().getName().equals("getByIds")).count());
+    }
+
+    @Test
+    void badIdsAreUserErrors() throws Exception {
+        graphQlTester.document("{ product(id: \"../etc\") { id } }").execute()
+                .errors().satisfy(errs -> assertThat(errs.getFirst().getExtensions()).containsEntry("code", "BAD_USER_INPUT"));
+        graphQlTester.document("{ products(ids: []) { id } }").execute()
+                .errors().satisfy(errs -> assertThat(errs.getFirst().getExtensions()).containsEntry("code", "BAD_USER_INPUT"));
+        verify(searchService, never()).getByIds(anyList());
+    }
 }
